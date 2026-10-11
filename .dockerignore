@@ -1,0 +1,4 @@
+*
+!Dockerfile
+!apache-baikal.conf
+!docker-entrypoint.sh

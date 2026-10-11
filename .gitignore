@@ -1,0 +1,5 @@
+/config/*
+!/config/.gitkeep
+/data/*
+!/data/.gitkeep
+/baikal-backup*.tar.gz
