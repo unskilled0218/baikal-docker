@@ -33,3 +33,21 @@ No existing Docker-project version file, release tags, or independent release co
 The Bash entry point delegates orchestration to a focused Python helper rather than embedding Python fragments throughout shell logic. This keeps JSON handling, URL normalization, and stage-aware cleanup in one place without introducing dependencies beyond the planned Python standard library.
 
 Real Docker-image and live Forgejo integration verification remain pending the prerequisites above; all available automated checks pass.
+
+## Follow-up: Use the connected project repository
+
+Removed `FORGEJO_URL` and `FORGEJO_REPOSITORY` inputs. The release command now derives the Forgejo HTTPS address and repository from the single effective `origin` push URL, including Git push URL rewriting. The project's `ssh://git@git.lan/dev/baikal-docker.git` selects `https://git.lan` and `dev/baikal-docker`. SSH remotes use HTTPS port 443 independently of their SSH port; HTTPS remotes preserve their HTTPS port and base path. Repository identity checks and custom CA trust remain enabled. Filesystem remotes cannot identify a Forgejo server and are now rejected.
+
+Updated help and README invocation. Adapted the disposable integration fixture to advertise an HTTPS origin, with a narrow Git wrapper routing tag lookup and push operations to the local bare repository. Git configuration discovery and URL rewriting still use real Git. Added focused inference tests for the project's SSH URL, SCP syntax, SSH ports, HTTPS base paths and ports, and invalid origin paths.
+
+Verification: `bash -n scripts/release.sh`, `python3 -m unittest discover -s tests` (30 tests), and `git diff --check` passed. Real Docker and live Forgejo verification retain the prerequisites recorded above.
+
+## Follow-up: Use a .crt CA certificate
+
+Updated the documented `FORGEJO_CA_CERT` path to `/path/to/forgejo-ca.crt` and clarified that the file contains a PEM-encoded CA certificate or bundle. Updated command help and the real-curl TLS fixture to use `ca.crt`. Certificate handling already accepts `.crt` paths without extension-specific restrictions.
+
+Verification: `python3 -m unittest discover -s tests` (30 tests) and `git diff --check` passed.
+
+## Follow-up: Read the token from its configuration file
+
+Updated the README invocation to use `FORGEJO_TOKEN="$(<"$HOME/.config/forgejo/forgejo-token")"`, followed by the existing export. Replaced the interactive token prompt with the requested Bash file read.

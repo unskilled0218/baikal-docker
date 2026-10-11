@@ -16,8 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 TAG_PATTERN = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"
 HELP = """Usage: ./scripts/release.sh <tag>
 Tag: vMAJOR.MINOR.PATCH, optionally followed by -prerelease (for example v1.0.0-rc.1).
-Required: FORGEJO_URL (HTTPS), FORGEJO_TOKEN.
-Optional: FORGEJO_REPOSITORY (default dev/baikal-docker), FORGEJO_CA_CERT.
+Required: FORGEJO_TOKEN.
+Optional: FORGEJO_CA_CERT (path to a PEM-encoded .crt CA certificate or bundle).
+Forgejo HTTPS address and repository are derived from origin's push URL.
 Builds a local image, pushes only the tag, and creates a Forgejo release.
 """
 
@@ -66,6 +67,24 @@ def destination(url):
           parsed.path.rstrip("/").removesuffix(".git").lstrip("/"))
 
 
+def forgejo_connection(url):
+  """Infer the HTTPS API and owner/repository from the connected Git remote."""
+  identity = destination(url)
+  if identity[0] not in ("ssh", "https") or any(c.isspace() for c in url):
+    raise ReleaseError("Origin push URL must use SSH or HTTPS to identify Forgejo.")
+  parts = identity[4].split("/")
+  if len(parts) < 2 or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", part)
+                           or part in (".", "..") for part in parts):
+    raise ReleaseError("Origin push URL must contain an owner/repository path.")
+  host = identity[1]
+  if ":" in host:
+    host = "[" + host + "]"
+  if identity[0] == "https" and identity[3] != 443:
+    host += ":" + str(identity[3])
+  base_path = "/" + "/".join(parts[:-2]) if len(parts) > 2 else ""
+  return "https://" + host + base_path, "/".join(parts[-2:])
+
+
 class Release:
   def __init__(self, tag, temp):
     self.tag = tag
@@ -111,18 +130,6 @@ class Release:
     if not re.fullmatch(TAG_PATTERN, self.tag):
       raise ReleaseError("Invalid version tag; use vMAJOR.MINOR.PATCH[-prerelease].")
     run(["git", "check-ref-format", "refs/tags/" + self.tag])
-    url = os.environ.get("FORGEJO_URL", "")
-    parsed = urlsplit(url)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-        or parsed.password is not None or parsed.query or parsed.fragment
-        or any(c.isspace() for c in url)):
-      raise ReleaseError("FORGEJO_URL must be an HTTPS base URL without credentials, query, or fragment.")
-    # Accessing port validates its range and syntax.
-    parsed.port
-    repo = os.environ.get("FORGEJO_REPOSITORY", "dev/baikal-docker")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or any(
-        part in (".", "..") for part in repo.split("/")):
-      raise ReleaseError("FORGEJO_REPOSITORY must be owner/repository.")
     token = os.environ.get("FORGEJO_TOKEN", "")
     if not token.strip() or any(ord(c) < 32 or ord(c) == 127 for c in token):
       raise ReleaseError("FORGEJO_TOKEN must be nonempty and contain no control characters.")
@@ -132,7 +139,6 @@ class Release:
       if not Path(self.ca).is_file() or not os.access(self.ca, os.R_OK):
         raise ReleaseError("FORGEJO_CA_CERT must be a readable PEM CA bundle.")
     (self.temp / "headers").write_text("Authorization: token " + token + "\nContent-Type: application/json\n")
-    self.base = url.rstrip("/") + "/api/v1/repos/" + repo
     if run(["git", "status", "--porcelain", "--untracked-files=all"]):
       raise ReleaseError("Release requires a clean tracked and untracked worktree.")
     self.commit = run(["git", "rev-parse", "HEAD"])
@@ -141,6 +147,8 @@ class Release:
       raise ReleaseError("Origin must have exactly one effective push destination.")
     self.push_url = urls[0]
     identity = destination(self.push_url)
+    url, repo = forgejo_connection(self.push_url)
+    self.base = url + "/api/v1/repos/" + repo
     if run(["git", "tag", "--list", self.tag]):
       raise ReleaseError("Version tag already exists locally.")
     if run(["git", "ls-remote", "--tags", self.push_url, "refs/tags/" + self.tag]):

@@ -81,14 +81,14 @@ class ReleaseTests(unittest.TestCase):
     cls.certs = Path(cls.cert_temp.name)
     command('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
             '-subj', '/CN=Release test CA', '-keyout', str(cls.certs / 'ca.key'),
-            '-out', str(cls.certs / 'ca.pem'))
+            '-out', str(cls.certs / 'ca.crt'))
     for name, host in [('server', 'localhost'), ('wrong', 'wrong.invalid')]:
       command('openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=' + host,
               '-keyout', str(cls.certs / (name + '.key')), '-out', str(cls.certs / (name + '.csr')))
       extension = cls.certs / (name + '.ext')
       extension.write_text('subjectAltName=DNS:' + host + '\nextendedKeyUsage=serverAuth\n')
       command('openssl', 'x509', '-req', '-in', str(cls.certs / (name + '.csr')),
-              '-CA', str(cls.certs / 'ca.pem'), '-CAkey', str(cls.certs / 'ca.key'),
+              '-CA', str(cls.certs / 'ca.crt'), '-CAkey', str(cls.certs / 'ca.key'),
               '-CAcreateserial', '-days', '1', '-extfile', str(extension),
               '-out', str(cls.certs / (name + '.pem')))
 
@@ -140,10 +140,22 @@ class ReleaseTests(unittest.TestCase):
     self.payload = None
     self.requests = []
     self.start_server()
+    self.origin = self.url + '/dev/baikal-docker.git'
+    command('git', 'remote', 'set-url', 'origin', self.origin, cwd=self.repo)
+    self.settings.update(origin=self.origin, remote=str(self.remote))
+    # Route only Git network operations to the disposable bare repository.
+    # Origin discovery and URL rewriting still use the real Git configuration.
+    git = self.bin / 'git'
+    git.write_text('#!/usr/bin/env python3\nimport json, os, sys\n'
+                   'args = sys.argv[1:]\n'
+                   'settings = json.load(open(os.environ["HOME"] + "/settings.json"))\n'
+                   'if args and args[0] in ("ls-remote", "push"):\n'
+                   '  args = [settings["remote"] if arg == settings["origin"] else arg for arg in args]\n'
+                   f'os.execv({shutil.which("git")!r}, ["git"] + args)\n')
+    git.chmod(0o755)
     self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.bin) + ':' + os.environ['PATH'],
-                    FORGEJO_URL=self.url, FORGEJO_TOKEN=TOKEN,
-                    FORGEJO_REPOSITORY='dev/baikal-docker',
-                    FORGEJO_CA_CERT=str(self.certs / 'ca.pem'))
+                    FORGEJO_TOKEN=TOKEN,
+                    FORGEJO_CA_CERT=str(self.certs / 'ca.crt'))
     self.env.pop('GIT_DIR', None)
     self.env.pop('GIT_WORK_TREE', None)
 
@@ -177,7 +189,7 @@ class ReleaseTests(unittest.TestCase):
           if test.settings.get('repository_status'):
             return self.reply(test.settings['repository_status'], {})
           return self.reply(200, {'full_name': test.settings.get('full_name', 'dev/baikal-docker'),
-                                 'clone_url': test.settings.get('clone_url', str(test.remote)),
+                                 'clone_url': test.settings.get('clone_url', test.origin),
                                  'ssh_url': test.settings.get('ssh_url', 'git@localhost:dev/baikal-docker.git')})
         if '/releases/tags/' in self.path:
           if test.settings.get('lookup_status'):
@@ -317,7 +329,7 @@ class ReleaseTests(unittest.TestCase):
     self.assertIsNone(self.payload)
 
   def test_remote_lookup_failure(self):
-    command('git', 'remote', 'set-url', 'origin', str(self.base / 'missing'), cwd=self.repo)
+    self.settings['remote'] = str(self.base / 'missing')
     self.assertNotEqual(self.release().returncode, 0)
     self.assert_no_publication()
 
@@ -330,11 +342,7 @@ class ReleaseTests(unittest.TestCase):
   def test_invalid_inputs(self):
     cases = [('bad', {}), ('v01.0.0', {}), ('v1.0.0', {'FORGEJO_TOKEN': ''}),
              ('v1.0.0', {'FORGEJO_TOKEN': TOKEN + '\n'}),
-             ('v1.0.0', {'FORGEJO_URL': ''}), ('v1.0.0', {'FORGEJO_URL': 'http://localhost'}),
-             ('v1.0.0', {'FORGEJO_URL': 'https://user@localhost'}),
-             ('v1.0.0', {'FORGEJO_URL': 'https://localhost/?query'}),
-             ('v1.0.0', {'FORGEJO_REPOSITORY': 'bad'}),
-             ('v1.0.0', {'FORGEJO_CA_CERT': str(self.base / 'missing.pem')})]
+             ('v1.0.0', {'FORGEJO_CA_CERT': str(self.base / 'missing.crt')})]
     for tag, env in cases:
       with self.subTest(tag=tag, env=list(env)):
         self.assertNotEqual(self.release(tag, **env).returncode, 0)
@@ -366,20 +374,22 @@ class ReleaseTests(unittest.TestCase):
 
   def test_separate_fetch_and_push_destinations(self):
     command('git', 'remote', 'set-url', 'origin', str(self.base / 'missing-fetch'), cwd=self.repo)
-    command('git', 'remote', 'set-url', '--push', 'origin', str(self.remote), cwd=self.repo)
+    command('git', 'remote', 'set-url', '--push', 'origin', self.origin, cwd=self.repo)
     result = self.release()
     self.assertEqual(result.returncode, 0, result.stderr)
 
   def test_push_url_rewriting(self):
     command('git', 'remote', 'set-url', 'origin', 'fixture:repo', cwd=self.repo)
-    command('git', 'config', 'url.' + str(self.remote) + '.pushInsteadOf', 'fixture:repo', cwd=self.repo)
+    command('git', 'config', 'url.' + self.origin + '.pushInsteadOf', 'fixture:repo', cwd=self.repo)
     result = self.release()
     self.assertEqual(result.returncode, 0, result.stderr)
 
-  def test_relative_push_destination_from_outside_repository(self):
+  def test_local_push_destination_is_rejected(self):
     command('git', 'remote', 'set-url', 'origin', '../remote.git', cwd=self.repo)
     result = self.release()
-    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn('must use SSH or HTTPS', result.stderr)
+    self.assert_no_publication()
 
   def test_only_selected_tag_is_pushed(self):
     command('git', 'tag', '-a', 'unrelated', '-m', 'Unrelated tag', cwd=self.repo)
@@ -425,7 +435,10 @@ class ReleaseTests(unittest.TestCase):
 
   def test_wrong_hostname(self):
     self.start_server('wrong')
-    result = self.release(FORGEJO_URL=self.url)
+    self.origin = self.url + '/dev/baikal-docker.git'
+    self.settings['origin'] = self.origin
+    command('git', 'remote', 'set-url', 'origin', self.origin, cwd=self.repo)
+    result = self.release()
     self.assertIn('transport/TLS', result.stderr)
     self.assert_no_publication()
 
@@ -446,6 +459,25 @@ class DestinationTests(unittest.TestCase):
                 'ssh://git@example.test:2222/dev/project.git',
                 'ssh://git@example.test/dev/Project.git'):
       self.assertNotEqual(normalize(url), normalize('git@example.test:dev/project.git'))
+
+  def test_connection_from_project_origin(self):
+    infer = self.module.forgejo_connection
+    self.assertEqual(infer('ssh://git@git.lan/dev/baikal-docker.git'),
+                     ('https://git.lan', 'dev/baikal-docker'))
+    self.assertEqual(infer('git@git.lan:dev/baikal-docker.git'),
+                     ('https://git.lan', 'dev/baikal-docker'))
+    self.assertEqual(infer('ssh://git@git.lan:2222/dev/baikal-docker.git'),
+                     ('https://git.lan', 'dev/baikal-docker'))
+    self.assertEqual(infer('https://git.lan:8443/forgejo/dev/baikal-docker.git'),
+                     ('https://git.lan:8443/forgejo', 'dev/baikal-docker'))
+
+  def test_invalid_connection_paths(self):
+    for url in ('https://git.lan/repository', 'https://git.lan/../repository',
+                'https://git.lan/dev/repository?query', 'https://git.lan/dev/repository#fragment',
+                'https://user:password@git.lan/dev/repository', '/tmp/local.git',
+                'http://git.lan/dev/repository'):
+      with self.subTest(url=url), self.assertRaises(self.module.ReleaseError):
+        self.module.forgejo_connection(url)
 
 
 if __name__ == '__main__':

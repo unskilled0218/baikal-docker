@@ -109,22 +109,24 @@ source without starting the service or uploading an image to a registry. The
 image retains the configured Compose reference (`baikal-local:0.12.1`).
 
 Create a Forgejo token with permission to read the repository and create releases.
-Token scope names depend on your installed Forgejo version. In Bash:
+Token scope names depend on your installed Forgejo version. Store the token in `$HOME/.config/forgejo/forgejo-token`. In Bash:
 
 ```bash
-export FORGEJO_URL='https://<forgejo-host>'
-export FORGEJO_REPOSITORY='dev/baikal-docker'
-export FORGEJO_CA_CERT='/path/to/forgejo-ca-bundle.pem'
-read -r -s -p 'Forgejo token: ' FORGEJO_TOKEN
-printf '\n'
+export FORGEJO_CA_CERT='/path/to/forgejo-ca.crt'
+FORGEJO_TOKEN="$(<"$HOME/.config/forgejo/forgejo-token")"
 export FORGEJO_TOKEN
 ./scripts/release.sh v0.1.0
 unset FORGEJO_TOKEN
 ```
 
-Omit `FORGEJO_CA_CERT` to use system trust. The PEM bundle must trust the server
-certificate, and the certificate hostname must match `FORGEJO_URL`. HTTPS
-verification stays enabled. Base paths in the Forgejo URL are supported.
+Omit `FORGEJO_CA_CERT` to use system trust. The `.crt` file must contain a PEM-encoded CA certificate or bundle that trusts the server
+certificate, and the certificate hostname must match the connected Git remote's hostname. HTTPS
+verification stays enabled. The Forgejo address and owner/repository are derived
+from the effective `origin` push URL; no separate URL or repository settings are needed.
+For this project, `ssh://git@git.lan/dev/baikal-docker.git` selects
+`https://git.lan` and `dev/baikal-docker`. SSH uses HTTPS port 443 for the API,
+independently of the SSH port. HTTPS remotes preserve their port and any base path
+before `owner/repository`. Local filesystem and other remote transports are rejected.
 SSH keys and SSH host-key trust for `origin` are separate from HTTPS trust.
 The effective origin push URL must match the API-advertised clone URL; multiple
 push destinations and SSH host aliases with different hostnames are rejected.
