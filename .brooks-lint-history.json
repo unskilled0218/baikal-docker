@@ -1,0 +1,13 @@
+[
+  {
+    "date": "2026-10-11",
+    "mode": "PR Review",
+    "score": 85,
+    "findings": {
+      "critical": 0,
+      "warning": 3,
+      "suggestion": 0
+    },
+    "scope": "tasks/1-build-and-release/2-plan.md; pre-revision design review"
+  }
+]
