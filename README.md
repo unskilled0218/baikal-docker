@@ -113,8 +113,7 @@ Token scope names depend on your installed Forgejo version. Store the token in `
 
 ```bash
 export FORGEJO_CA_CERT='/path/to/forgejo-ca.crt'
-FORGEJO_TOKEN="$(<"$HOME/.config/forgejo/forgejo-token")"
-export FORGEJO_TOKEN
+export FORGEJO_TOKEN="$(<"$HOME/.config/forgejo/forgejo-token")"
 ./scripts/release.sh v0.1.0
 unset FORGEJO_TOKEN
 ```
