@@ -60,3 +60,17 @@ Ran the new build/export stages against captured committed source `bd0b1f4731ed2
 Python 3.11 or newer is now explicit because streaming `hashlib.file_digest` is used. The current raw/gzip saved-layer formats are supported; zstd-compressed saves fail explicitly before publication rather than requiring an undeclared decompression dependency. Unique remote staging tags are retained, while corresponding local temporary references are cleaned; the public version index uses immutable runnable child digests. Retained recovery directories contain only image artifacts and a credential-free state summary and may be removed by normal system temporary-file cleanup, so documentation advises copying needed files to durable storage.
 
 The plan's "ephemeral Git remote configuration" uses a temporary bare repository with the effective URL rewrite rules copied into its private local configuration, rather than passed as command arguments that might contain unrelated Git credentials. Inspection showed that `git -c remote.<name>.url=... remote get-url <name>` alone does not recognize an otherwise unconfigured remote. The isolated probe preserves the intended second-resolution check without changing project Git configuration.
+
+## Follow-up: Diagnose preflight HTTP 403
+
+Read-only preflight diagnosis with the configured token confirmed that repository metadata and release-tag lookup succeed, then `GET /api/v1/user` returns HTTP 403. No build or publication occurred. The token must permit user-profile access, and the new workflow also needs package permissions. Forgejo 16 repository-specific tokens cannot grant either category.
+
+Updated HTTP errors to name the failing endpoint and provide user/package scope hints for HTTP 403. Documented `read:user`, `write:repository`, and `write:package` with All-access token selection, replacement token storage, and environment refresh. Added a regression that checks the user endpoint, required scope, credential protection, and absence of publication.
+
+Verification: the new token-scope test passed; both existing authentication tests passed; `git diff --check` passed. The user must update the stored token and export it again before retrying the live release.
+
+## Follow-up: Use the Git-configured registry username
+
+Replaced the profile API lookup with `git config --get user.name`, as requested. The current project's value is `dev`. Preflight rejects a missing value or display name that is not a valid Forgejo username, and the configured username must identify the token's account. Removed the user-profile scope hint and documented that `read:user` is no longer required. Repository and package permissions remain required; repository-specific tokens cannot publish Packages.
+
+Verification: all three username-focused integration tests passed, including full publication orchestration with the profile endpoint configured to return HTTP 403, and missing/invalid usernames stopping before registry login. `git diff --check` passed. This supersedes the profile-permission requirement described in the preceding follow-up.

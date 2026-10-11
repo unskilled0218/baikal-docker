@@ -219,7 +219,7 @@ class ReleaseTests(unittest.TestCase):
       path.mkdir()
     command('git', 'init', str(self.repo))
     command('git', 'init', '--bare', str(self.remote))
-    command('git', 'config', 'user.name', 'Release Test', cwd=self.repo)
+    command('git', 'config', 'user.name', 'fixture-user', cwd=self.repo)
     command('git', 'config', 'user.email', 'release@example.invalid', cwd=self.repo)
     (self.repo / 'scripts').mkdir()
     for name in ('release.sh', 'release.py', 'release_support.py'):
@@ -309,7 +309,7 @@ class ReleaseTests(unittest.TestCase):
                                  'id': 17, 'clone_url': test.settings.get('clone_url', test.origin),
                                  'ssh_url': test.settings.get('ssh_url', 'git@localhost:dev/baikal-docker.git')})
         if self.path == '/forgejo/api/v1/user':
-          return self.reply(200, {'login': 'fixture-user'})
+          return self.reply(403, {'message': TOKEN})
         if self.path.startswith('/forgejo/api/v1/packages/'):
           if not (test.home / 'index.json').exists():
             return self.reply(200, [])
@@ -536,6 +536,26 @@ class ReleaseTests(unittest.TestCase):
     self.settings['auth_fail'] = True
     result = self.release()
     self.assertIn('HTTP 401', result.stderr)
+    self.assert_no_publication()
+
+  def test_git_username_is_used_without_user_profile_permission(self):
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertFalse(any(path.endswith('/api/v1/user') for method, path in self.requests))
+    login = next(record for record in self.records if record['event'] == 'login')
+    self.assertEqual(login['args'][login['args'].index('--username') + 1], 'fixture-user')
+
+  def test_missing_git_username_stops_before_registry_login(self):
+    command('git', 'config', '--unset', 'user.name', cwd=self.repo)
+    result = self.release()
+    self.assertIn('Git user.name', result.stderr)
+    self.assert_no_publication()
+    self.assertFalse(any(record['event'] == 'login' for record in self.records))
+
+  def test_display_name_is_rejected_as_registry_username(self):
+    command('git', 'config', 'user.name', 'Release Test', cwd=self.repo)
+    result = self.release()
+    self.assertIn('Git user.name', result.stderr)
     self.assert_no_publication()
 
   def test_existing_release(self):

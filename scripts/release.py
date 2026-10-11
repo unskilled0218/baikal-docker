@@ -165,7 +165,13 @@ class Release:
     except CommandError as error:
       raise ReleaseError("Forgejo transport/TLS request failed: " + str(error)) from None
     if status not in expected:
-      raise ReleaseError(f"Forgejo {method} request failed (HTTP {status}).")
+      endpoint = urlsplit(url).path
+      hint = ""
+      if status == "403":
+        if path.startswith("/api/v1/packages/"):
+          scope = "read:package" if method == "GET" else "write:package"
+          hint = f" Check {scope} scope and package-owner access; repository-specific tokens cannot access Packages."
+      raise ReleaseError(f"Forgejo {method} {endpoint} request failed (HTTP {status})." + hint)
     if status == "404":
       return None
     if download:
@@ -228,10 +234,14 @@ class Release:
       raise ReleaseError("Forgejo repository ID is invalid.")
     if self.api("GET", "/releases/tags/" + quote(self.tag, safe=""), {"200", "404"}) is not None:
       raise ReleaseError("Forgejo release already exists.")
-    user = self.api("GET", "/api/v1/user", {"200"})
-    login = user.get("login", "")
-    if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", login):
-      raise ReleaseError("Forgejo token user login is invalid.")
+    try:
+      login = run(["git", "config", "--get", "user.name"])
+    except CommandError as error:
+      if error.code != 1:
+        raise
+      login = ""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", login):
+      raise ReleaseError("Git user.name must be your Forgejo login username; configure git config user.name <username>.")
     SECRETS.add(base64.b64encode((login + ":" + token).encode()).decode())
     self.configure_docker(login, token)
     self.ensure_unused_version()

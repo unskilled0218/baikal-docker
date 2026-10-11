@@ -12,7 +12,17 @@ Allow enough disk space for two platform images, their uncompressed saves, compr
 
 Project version is recorded in `VERSION`, separately from Baïkal's version. Release tags use lowercase `vMAJOR.MINOR.PATCH`, optionally followed by a prerelease suffix such as `v0.2.0-rc.1`. Commit the version change before releasing. Tracked and untracked source must be clean; ignored persistent data is excluded. Existing Git tags, releases, and final container version tags are rejected.
 
-Create a Forgejo token with permission to read the token user's profile, read the repository, create releases and attachments, and read/write container packages for the repository owner. Scope names depend on the Forgejo version. Store it in `$HOME/.config/forgejo/forgejo-token`. The script obtains the login name from the token user; an organization repository owner is not used as a login name.
+Create a Forgejo token with permission to read the repository, create releases and attachments, and read/write container packages for the repository owner. Scope names depend on the Forgejo version. Store it in `$HOME/.config/forgejo/forgejo-token`. The script uses `git config --get user.name` as the registry login username. This value must be your Forgejo account username, not a display name or organization name; the token must belong to that account.
+
+On Forgejo 16, select **All (public, private, and limited)** access and enable `write:repository` and `write:package`. Write scopes include their read operations. No profile lookup or `read:user` permission is required. **Specific repositories** tokens cannot grant package scopes and therefore cannot run this publication workflow. After changing the stored token, export `FORGEJO_TOKEN` again before retrying.
+
+Set the account username in this project's Git configuration if needed:
+
+```sh
+git config user.name 'your-forgejo-username'
+```
+
+Git also uses `user.name` for commit and annotated-tag author names.
 
 ## CA trust
 
