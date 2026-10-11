@@ -80,3 +80,19 @@ Verification: all three username-focused integration tests passed, including ful
 Added immediate, elapsed-time progress logs on stderr for prerequisites, Git/source checks, Docker and registry login, HTTP request paths/statuses, both platform builds/exports, compression/checksums, package pushes/index publication, Git/release creation, asset uploads/downloads, final verification, and cleanup. Long-running subprocesses report the current stage every 15 seconds. Tokens, authentication headers, request/response bodies, and raw child output are not streamed into logs; messages use the existing redaction helper. Final release details remain on stdout.
 
 Updated subprocess waiting to preserve stdin across progress timeouts and kill/wait for the child before interruption cleanup. Verification: both progress tests and the interruption test passed, then the full `python3 -m unittest discover -s tests` suite passed with 82 tests. `bash -n scripts/release.sh` and `git diff --check` passed.
+
+## Follow-up: Rebuild existing versions locally
+
+The user selected local rebuilding for existing versions. The same release command now detects an existing local Git tag and builds that tag's commit instead of rejecting it or substituting the current HEAD. A remote-only tag also selects local rebuilding; missing source objects are fetched from the checked Git destination without creating a local tag or writing FETCH_HEAD. Added explicit `--build-only` for a local tag or current HEAD without querying remote tags.
+
+Local builds do not require Forgejo credentials, profile access, registry login, package checks, or publication. Builder/Compose checks remain active. Both local platform references are retained, the native alias is updated, and archives, checksum files, and a source/identity `build.json` summary are saved under a unique `dist/<tag>/<run>/` directory. Added `/dist/` to `.gitignore`. New-version publication retains its original workflow.
+
+Verification: existing local-tag, existing remote-tag, missing remote-source fetch, token-free build-only, and progress cases passed. The full `python3 -m unittest discover -s tests` suite passed with 84 tests. `bash -n scripts/release.sh` and `git diff --check` passed. No existing production tag, package, or release was rewritten during this change.
+
+## Follow-up: Confirm rebuilding and re-releasing
+
+Existing versions now prompt in a terminal before rebuilding and re-releasing. The prompt names the tag and captured commit and explains replacement of the versioned package and matching release assets. Only `y` or `yes` enables re-release; other answers select local rebuilding. `--rerelease` requests the same confirmation when stdin is redirected, while `--build-only` suppresses it.
+
+Confirmed re-release builds the original tagged commit, permits replacement of its package index, reuses matching Git tags without force or retargeting, updates existing release metadata with PATCH, and deletes/replaces only attachments whose names match the four generated artifacts. Unrelated attachments remain. Conflicting local/remote commits or a tag changed during rebuilding cause an error. Deleted/attempted assets are recorded in partial-publication recovery state.
+
+Verification: all five re-release tests passed, then the full `python3 -m unittest discover -s tests` suite passed with 89 tests. Cases cover confirmation/default-local behavior, existing package/release replacement, preservation of the Git tag and unrelated attachments, conflicting tag commits, missing tags, and recovery after an asset replacement failure. The installed Forgejo schema confirms release PATCH returns HTTP 200. `bash -n scripts/release.sh` and `git diff --check` passed. No production re-release was executed during development.

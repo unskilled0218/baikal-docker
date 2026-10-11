@@ -170,6 +170,8 @@ elif args[:2] == ['manifest', 'annotate']:
 elif args[:2] == ['manifest', 'push']:
   record('index-push')
   if settings.get('index_fail'): sys.exit(1)
+  settings['existing_image'] = False
+  (root / 'settings.json').write_text(json.dumps(settings))
   print(digest((root / 'index.json').read_bytes()))
 elif args[:2] == ['image', 'rm']:
   assert '-baikal-release-' in args[-1]
@@ -227,7 +229,7 @@ class ReleaseTests(unittest.TestCase):
       shutil.copy2(ROOT / 'scripts' / name, self.repo / 'scripts' / name)
     shutil.copy2(ROOT / 'docker-compose.yml', self.repo / 'docker-compose.yml')
     (self.repo / 'marker').write_text('captured source')
-    (self.repo / '.gitignore').write_text('data/\n__pycache__/\n')
+    (self.repo / '.gitignore').write_text('data/\n__pycache__/\ndist/\n')
     command('git', 'add', '.', cwd=self.repo)
     command('git', 'commit', '-m', 'Fixture', cwd=self.repo)
     self.commit = command('git', 'rev-parse', 'HEAD', cwd=self.repo)
@@ -266,7 +268,7 @@ class ReleaseTests(unittest.TestCase):
                    'settings = json.load(open(os.environ["HOME"] + "/settings.json"))\n'
                    'with open(os.environ["HOME"] + "/git-args", "a") as out:\n'
                    '  out.write(json.dumps(args) + "\\n")\n'
-                   'if args and args[0] in ("ls-remote", "push"):\n'
+                   'if args and args[0] in ("ls-remote", "push", "fetch"):\n'
                    '  args = [settings["remote"] if arg == settings["origin"] else arg for arg in args]\n'
                    f'os.execv({shutil.which("git")!r}, ["git"] + args)\n')
     git.chmod(0o755)
@@ -334,7 +336,9 @@ class ReleaseTests(unittest.TestCase):
         if '/releases/tags/' in self.path:
           if test.settings.get('lookup_status'):
             return self.reply(test.settings['lookup_status'], {})
-          return self.reply(200 if test.settings.get('existing_release') else 404, {})
+          if test.settings.get('existing_release'):
+            return self.reply(200, {'id': 1, 'tag_name': test.tag, 'html_url': test.url + '/dev/baikal-docker/releases/1'})
+          return self.reply(404, {})
         if '/tags/' in self.path:
           commit = command('git', 'rev-parse', test.tag + '^{}', cwd=test.remote)
           return self.reply(200, {'commit': {'sha': test.settings.get('resolved_commit', commit)}})
@@ -379,6 +383,19 @@ class ReleaseTests(unittest.TestCase):
         self.reply(201, {'id': 1, 'tag_name': test.settings.get('returned_tag', test.tag),
                          'html_url': test.settings.get('release_url', test.url + '/dev/baikal-docker/releases/1')})
 
+      def do_PATCH(self):
+        test.requests.append(('PATCH', self.path))
+        test.payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.reply(200, {'id': 1, 'tag_name': test.tag, 'html_url': test.url + '/dev/baikal-docker/releases/1'})
+
+      def do_DELETE(self):
+        test.requests.append(('DELETE', self.path))
+        identifier = int(self.path.rsplit('/', 1)[1])
+        test.attachments = [item for item in test.attachments if item['id'] != identifier]
+        self.send_response(204)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(self.certs / (certificate + '.pem'), self.certs / (certificate + '.key'))
@@ -389,13 +406,18 @@ class ReleaseTests(unittest.TestCase):
     self.addCleanup(server.shutdown)
     self.url = f'https://localhost:{server.server_port}/forgejo'
 
-  def release(self, tag='v0.1.0', **env):
+  def release(self, tag='v0.1.0', *, build_only=False, rerelease=False, answer=None, **env):
     self.tag = tag
     self.settings['tag'] = tag
     (self.home / 'settings.json').write_text(json.dumps(self.settings))
     environment = dict(self.env, **env)
-    result = subprocess.run([str(self.repo / 'scripts' / 'release.sh'), tag], cwd=self.base,
-                            env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    args = [str(self.repo / 'scripts' / 'release.sh')]
+    if build_only:
+      args.append('--build-only')
+    if rerelease:
+      args.append('--rerelease')
+    result = subprocess.run([*args, tag], cwd=self.base,
+                            env=environment, input=answer, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     self.assertNotIn(TOKEN, result.stdout + result.stderr)
     if (self.home / 'curl-args').exists():
       text = (self.home / 'curl-args').read_text()
@@ -503,15 +525,116 @@ class ReleaseTests(unittest.TestCase):
 
   def test_existing_local_tag(self):
     command('git', 'tag', 'v0.1.0', cwd=self.repo)
+    (self.repo / 'marker').write_text('later source')
+    command('git', 'add', 'marker', cwd=self.repo)
+    command('git', 'commit', '-m', 'Later source', cwd=self.repo)
     result = self.release()
-    self.assertIn('exists locally', result.stderr)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn('rebuilding its commit locally', result.stderr)
+    self.assertIn(self.commit, result.stdout)
+    self.assertEqual(next(record['source'] for record in self.records if record['event'] == 'build'), 'captured source')
+    self.assertEqual(self.requests, [])
+    self.assertEqual(command('git', 'tag', cwd=self.remote), '')
+    archives = list((self.repo / 'dist').glob('*/*/*.tar.gz'))
+    self.assertEqual(len(archives), 2)
+    self.assertEqual(len(list((self.repo / 'dist').glob('*/*/*.tar.gz.sha256'))), 2)
+    self.assertEqual(command('git', 'status', '--porcelain', cwd=self.repo), '')
+    self.assertFalse(any(record['event'] in ('login', 'package-push', 'cleanup') for record in self.records))
     self.assertIsNone(self.payload)
 
   def test_existing_remote_tag(self):
     command('git', 'push', str(self.remote), 'HEAD:refs/tags/v0.1.0', cwd=self.repo)
     result = self.release()
-    self.assertIn('exists remotely', result.stderr)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn('Existing remote tag', result.stderr)
+    self.assertIn(self.commit, result.stdout)
+    self.assertEqual(self.requests, [])
+    self.assertEqual(command('git', 'tag', cwd=self.repo), '')
     self.assertIsNone(self.payload)
+
+  def test_build_only_needs_no_forgejo_token_and_creates_no_tag(self):
+    result = self.release('v0.2.0-local', build_only=True, FORGEJO_TOKEN='')
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn('Local rebuild completed', result.stderr)
+    self.assertEqual(self.requests, [])
+    self.assertEqual(command('git', 'tag', cwd=self.repo), '')
+    self.assertEqual(command('git', 'tag', cwd=self.remote), '')
+    self.assertFalse(any(record['event'] in ('login', 'package-push') for record in self.records))
+
+  def test_remote_tag_rebuild_fetches_missing_source_without_creating_local_tag(self):
+    other = self.base / 'remote-source'
+    command('git', 'clone', '--no-local', str(self.repo), str(other))
+    command('git', 'config', 'user.name', 'fixture-user', cwd=other)
+    command('git', 'config', 'user.email', 'fixture@example.invalid', cwd=other)
+    (other / 'marker').write_text('remote tagged source')
+    command('git', 'add', 'marker', cwd=other)
+    command('git', 'commit', '-m', 'Remote tagged source', cwd=other)
+    remote_commit = command('git', 'rev-parse', 'HEAD', cwd=other)
+    command('git', 'push', str(self.remote), 'HEAD:refs/tags/v0.2.0-remote', cwd=other)
+    result = self.release('v0.2.0-remote', FORGEJO_TOKEN='')
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn(remote_commit, result.stdout)
+    self.assertEqual(next(record['source'] for record in self.records if record['event'] == 'build'), 'remote tagged source')
+    self.assertEqual(command('git', 'tag', cwd=self.repo), '')
+    self.assertEqual(self.requests, [])
+
+  def test_rerelease_requires_confirmation_and_no_defaults_to_local(self):
+    command('git', 'tag', 'v0.2.0', cwd=self.repo)
+    result = self.release('v0.2.0', rerelease=True, answer='no\n', FORGEJO_TOKEN='')
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn('Rebuild and re-release it?', result.stderr)
+    self.assertIn('Local rebuild selected', result.stderr)
+    self.assertEqual(self.requests, [])
+
+  def test_confirmed_rerelease_updates_assets_and_preserves_existing_tag(self):
+    command('git', 'tag', '-a', 'v0.2.0', '-m', 'Original tag', cwd=self.repo)
+    command('git', 'push', str(self.remote), 'refs/tags/v0.2.0', cwd=self.repo)
+    original_tag = command('git', 'rev-parse', 'refs/tags/v0.2.0', cwd=self.remote)
+    self.settings.update(existing_release=True, existing_image=True)
+    old_name = 'baikal-docker-v0.2.0-linux-amd64.tar.gz'
+    self.attachments = [{'id': 101, 'name': old_name, 'size': 3, 'browser_download_url': self.url + '/downloads/' + old_name},
+                        {'id': 102, 'name': 'unrelated.txt', 'size': 3, 'browser_download_url': self.url + '/downloads/unrelated.txt'}]
+    result = self.release('v0.2.0', rerelease=True, answer='yes\n')
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn('Re-release confirmed', result.stderr)
+    self.assertTrue(any(method == 'PATCH' for method, path in self.requests))
+    self.assertTrue(any(method == 'DELETE' and path.endswith('/101') for method, path in self.requests))
+    self.assertFalse(any(method == 'DELETE' and path.endswith('/102') for method, path in self.requests))
+    self.assertEqual(command('git', 'rev-parse', 'refs/tags/v0.2.0', cwd=self.remote), original_tag)
+    self.assertEqual(len(self.attachments), 5)
+    self.assertIsNone(self.payload.get('tag_name'))
+    self.assertIsNone(self.payload.get('target_commitish'))
+
+  def test_rerelease_rejects_conflicting_local_and_remote_commits(self):
+    command('git', 'tag', 'v0.2.0', cwd=self.repo)
+    (self.repo / 'marker').write_text('different remote source')
+    command('git', 'add', 'marker', cwd=self.repo)
+    command('git', 'commit', '-m', 'Different remote source', cwd=self.repo)
+    command('git', 'push', str(self.remote), 'HEAD:refs/tags/v0.2.0', cwd=self.repo)
+    result = self.release('v0.2.0', rerelease=True, answer='yes\n')
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn('different commits', result.stderr)
+    self.assertEqual(self.requests, [])
+    self.assertFalse(any(record['event'] == 'build' for record in self.records))
+
+  def test_rerelease_without_existing_tag_is_rejected(self):
+    result = self.release('v0.2.0', rerelease=True, answer='yes\n')
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn('requires an existing Git', result.stderr)
+    self.assert_no_publication()
+
+  def test_rerelease_asset_failure_reports_deleted_asset_and_recovery(self):
+    command('git', 'tag', 'v0.2.0', cwd=self.repo)
+    self.settings.update(existing_release=True, upload_fail=1)
+    old_name = 'baikal-docker-v0.2.0-linux-amd64.tar.gz'
+    self.attachments = [{'id': 101, 'name': old_name, 'size': 3, 'browser_download_url': self.url + '/downloads/' + old_name}]
+    result = self.release('v0.2.0', rerelease=True, answer='yes\n')
+    self.assertNotEqual(result.returncode, 0)
+    import re
+    recovery = Path(re.search(r'Recovery files: (.+)', result.stderr)[1])
+    state = json.loads((recovery / 'state.json').read_text())
+    self.assertEqual(state['progress']['deleted_assets'], [old_name])
+    self.assertEqual(len(list(recovery.glob('*.tar.gz*'))), 4)
 
   def test_remote_lookup_failure(self):
     self.settings['remote'] = str(self.base / 'missing')

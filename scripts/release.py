@@ -30,11 +30,15 @@ else:
 ROOT = Path(__file__).resolve().parent.parent
 ARCHITECTURES = ("amd64", "arm64")
 TAG_PATTERN = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9a-z]+(?:[.-][0-9a-z]+)*)?"
-HELP = """Usage: ./scripts/release.sh <tag>
+HELP = """Usage: ./scripts/release.sh [--build-only | --rerelease] <tag>
 Tag: vMAJOR.MINOR.PATCH[-prerelease], lowercase (for example v0.2.0-rc.1).
-Required: FORGEJO_TOKEN. Optional: FORGEJO_CA_CERT (PEM-encoded .crt CA bundle).
+Publishing requires FORGEJO_TOKEN. Optional: FORGEJO_CA_CERT (PEM-encoded .crt CA bundle).
 Forgejo and registry identity come from origin's push URL.
 Builds AMD64/ARM64, publishes Packages, pushes the tag, and uploads release archives/checksums.
+Existing Git tags prompt before re-release in a terminal; the default is a local rebuild.
+--rerelease also requests confirmation when stdin is redirected (answer y or yes).
+--build-only builds locally without publishing, including when the tag is new.
+Local build archives/checksums are saved under dist/<tag>/<run>/.
 Docker Engine, Compose v2, Buildx, and both-platform execution are required.
 """
 
@@ -125,7 +129,7 @@ def registry_security(info, authority, endpoint):
 
 
 class Release:
-  def __init__(self, tag, temp):
+  def __init__(self, tag, temp, *, build_only=False, rerelease=False):
     self.tag = tag
     self.temp = Path(temp)
     self.stage = "preflight"
@@ -135,6 +139,12 @@ class Release:
     self.publication_started = False
     self.docker_env = docker_environment()
     self.pub_env = None
+    self.build_only = build_only
+    self.explicit_build_only = build_only
+    self.ask_rerelease = rerelease
+    self.rerelease = False
+    self.local_tag = False
+    self.existing_release = None
     self.started = time.monotonic()
 
   def log(self, message):
@@ -210,19 +220,16 @@ class Release:
       raise ReleaseError("Invalid version tag; use lowercase vMAJOR.MINOR.PATCH[-prerelease].")
     run(["git", "check-ref-format", "refs/tags/" + self.tag])
     token = os.environ.get("FORGEJO_TOKEN", "")
-    if not token.strip() or any(ord(c) < 32 or ord(c) == 127 for c in token):
-      raise ReleaseError("FORGEJO_TOKEN must be nonempty and contain no control characters.")
-    SECRETS.add(token)
-    self.ca = os.environ.get("FORGEJO_CA_CERT", "")
-    if self.ca:
-      self.ca = str(Path(self.ca).resolve())
-      if not Path(self.ca).is_file() or not os.access(self.ca, os.R_OK):
-        raise ReleaseError("FORGEJO_CA_CERT must be a readable PEM CA bundle.")
-    (self.temp / "headers").write_text("Authorization: token " + token + "\n")
+    if token:
+      SECRETS.add(token)
     if run(["git", "status", "--porcelain", "--untracked-files=all"]):
       raise ReleaseError("Release requires a clean tracked and untracked worktree.")
-    self.commit = run(["git", "rev-parse", "HEAD"])
-    self.log("Captured source commit " + self.commit)
+    local_tag = bool(run(["git", "tag", "--list", self.tag]))
+    self.local_tag = local_tag
+    self.commit = run(["git", "rev-parse", "refs/tags/" + self.tag + "^{commit}" if local_tag else "HEAD"])
+    if local_tag:
+      self.build_only = True
+      self.log("Existing local tag " + self.tag + "; rebuilding its commit locally")
     urls = run(["git", "remote", "get-url", "--push", "--all", "origin"]).splitlines()
     if len(urls) != 1:
       raise ReleaseError("Origin must have exactly one effective push destination.")
@@ -236,11 +243,41 @@ class Release:
     self.source_url = self.server + "/" + self.repository
     owner, name = self.repository.split("/")
     self.package_path = "/api/v1/packages/" + quote(owner, safe="") + "/container/" + quote(name.lower(), safe="")
-    if run(["git", "tag", "--list", self.tag]):
-      raise ReleaseError("Version tag already exists locally.")
-    self.log("Checking remote Git tag " + self.tag)
-    if run(["git", "ls-remote", "--tags", self.push_url, "refs/tags/" + self.tag], progress=self.waiting):
-      raise ReleaseError("Version tag already exists remotely.")
+    if not self.build_only:
+      self.log("Checking remote Git tag " + self.tag)
+      commit = self.remote_tag_commit()
+      if commit:
+        try:
+          run(["git", "cat-file", "-e", commit + "^{commit}"])
+        except CommandError:
+          run(["git", "fetch", "--no-tags", "--no-write-fetch-head", self.push_url, "refs/tags/" + self.tag],
+              capture=False, progress=self.waiting)
+        self.commit = run(["git", "rev-parse", commit + "^{commit}"])
+        self.build_only = True
+        self.log("Existing remote tag " + self.tag + "; rebuilding its commit locally")
+    self.log("Captured source commit " + self.commit)
+    existing_tag = self.build_only and not self.explicit_build_only
+    if self.ask_rerelease and not existing_tag:
+      raise ReleaseError("--rerelease requires an existing Git version tag.")
+    if existing_tag and (self.ask_rerelease or sys.stdin.isatty()):
+      self.rerelease = self.confirm_rerelease()
+      self.build_only = not self.rerelease
+    if self.build_only:
+      self.configure_builder()
+      self.log("Local build preflight passed")
+      return
+    if self.rerelease:
+      remote_commit = self.remote_tag_commit()
+      if remote_commit and remote_commit != self.commit:
+        raise ReleaseError("Local and remote version tags identify different commits; cannot re-release.")
+    if not token.strip() or any(ord(c) < 32 or ord(c) == 127 for c in token):
+      raise ReleaseError("FORGEJO_TOKEN must be nonempty and contain no control characters.")
+    self.ca = os.environ.get("FORGEJO_CA_CERT", "")
+    if self.ca:
+      self.ca = str(Path(self.ca).resolve())
+      if not Path(self.ca).is_file() or not os.access(self.ca, os.R_OK):
+        raise ReleaseError("FORGEJO_CA_CERT must be a readable PEM CA bundle.")
+    (self.temp / "headers").write_text("Authorization: token " + token + "\n")
     repository = self.api("GET", "", {"200"})
     advertised = repository.get("ssh_url" if identity[0] == "ssh" else "clone_url")
     if repository.get("full_name") != self.repository or not isinstance(advertised, str) or destination(advertised) != identity:
@@ -248,8 +285,12 @@ class Release:
     self.repo_id = repository.get("id")
     if type(self.repo_id) is not int or self.repo_id <= 0:
       raise ReleaseError("Forgejo repository ID is invalid.")
-    if self.api("GET", "/releases/tags/" + quote(self.tag, safe=""), {"200", "404"}) is not None:
+    self.existing_release = self.api("GET", "/releases/tags/" + quote(self.tag, safe=""), {"200", "404"})
+    if self.existing_release is not None and not self.rerelease:
       raise ReleaseError("Forgejo release already exists.")
+    if self.existing_release is not None and (self.existing_release.get("tag_name") != self.tag
+        or type(self.existing_release.get("id")) is not int or self.existing_release["id"] <= 0):
+      raise ReleaseError("Existing release identity is invalid.")
     try:
       login = run(["git", "config", "--get", "user.name"])
     except CommandError as error:
@@ -263,6 +304,27 @@ class Release:
     self.ensure_unused_version()
     self.check_package_association()
     self.log("Preflight passed")
+
+  def confirm_rerelease(self):
+    message = (f"Version {self.tag} exists at {self.commit}. Rebuild and re-release it? "
+               "This replaces the package version and matching release assets. "
+               "Answer no for a local rebuild only. [y/N]: ")
+    print(sanitized(message), file=sys.stderr, end="", flush=True)
+    answer = sys.stdin.readline().strip().lower()
+    confirmed = answer in ("y", "yes")
+    self.log("Re-release confirmed" if confirmed else "Local rebuild selected")
+    return confirmed
+
+  def remote_tag_commit(self):
+    reference = "refs/tags/" + self.tag
+    result = run(["git", "ls-remote", "--tags", self.push_url, reference, reference + "^{}"], progress=self.waiting)
+    if not result:
+      return None
+    refs = dict((line.split()[1], line.split()[0]) for line in result.splitlines())
+    commit = refs.get(reference + "^{}") or refs.get(reference)
+    if not commit or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+      raise ReleaseError("Remote tag returned an invalid commit identity.")
+    return commit
 
   def check_git_rewrites(self, identity):
     # get-url requires a locally configured remote; command-line -c alone is not sufficient.
@@ -290,8 +352,8 @@ class Release:
       if len(second) != 1 or destination(second[0]) != identity:
         raise ReleaseError("Captured origin push URL changes on a second Git rewrite resolution.")
 
-  def configure_docker(self, login, token):
-    self.log("Checking Docker, builder platforms, and registry TLS configuration")
+  def configure_builder(self):
+    self.log("Checking Docker and builder platforms")
     run(["docker", "compose", "version"], env=self.docker_env)
     run(["docker", "buildx", "version"], env=self.docker_env)
     builder = run(["docker", "buildx", "inspect"], env=self.docker_env)
@@ -306,12 +368,17 @@ class Release:
     self.native = {"x86_64": "amd64", "aarch64": "arm64"}.get(info.get("Architecture"), info.get("Architecture"))
     if self.native not in ARCHITECTURES:
       raise ReleaseError("Docker daemon native architecture must be AMD64 or ARM64.")
+    self.docker_info = info
+
+  def configure_docker(self, login, token):
+    self.configure_builder()
+    self.log("Checking registry TLS configuration")
     context = json.loads(run(["docker", "context", "inspect"], env=self.docker_env))
     if not isinstance(context, list) or len(context) != 1:
       raise ReleaseError("Cannot resolve the selected Docker context.")
     context = context[0]
     endpoint = self.docker_env.get("DOCKER_HOST") or context.get("Endpoints", {}).get("docker", {}).get("Host", "")
-    registry_security(info, self.registry, endpoint)
+    registry_security(self.docker_info, self.registry, endpoint)
     config_dir = self.temp / "docker-auth"
     config_dir.mkdir()
     # A blank target entry makes ContainsAuth true, disabling Docker's automatic native-store discovery.
@@ -345,6 +412,9 @@ class Release:
     return result
 
   def ensure_unused_version(self):
+    if self.rerelease:
+      self.log("Confirmed replacement of container version " + self.image)
+      return
     self.log("Checking container version " + self.image)
     if self.inspect_registry(self.image, absent=True) is not None:
       raise ReleaseError("Container image version already exists.")
@@ -507,6 +577,23 @@ class Release:
     self.check_package_association(required=True)
     self.progress["associated"] = True
 
+  def save_local_build(self):
+    self.stage = "saving local build"
+    directory = ROOT / "dist" / self.tag / self.temp.name
+    self.log("Saving local build artifacts to " + str(directory))
+    directory.mkdir(parents=True)
+    for asset in self.assets:
+      shutil.move(asset, directory / asset.name)
+    (directory / "build.json").write_text(json.dumps({
+      "tag": self.tag, "commit": self.commit, "local_image": self.local_image,
+      "images": self.images,
+    }, indent=2) + "\n")
+    self.stage = "complete"
+    self.log("Local rebuild completed; image references and archives retained")
+    print(f"Local image: {self.local_image}\nCommit: {self.commit}\nTag: {self.tag}\nArtifacts: {directory}")
+    for image in self.images:
+      print("Local " + image["architecture"] + " image: " + image["reference"])
+
   def verify_index(self):
     descriptor = self.inspect_registry(self.image)
     raw = self.inspect_registry(self.image, raw=True)
@@ -521,33 +608,60 @@ class Release:
     self.stage = "tag destination recheck"
     self.log("Rechecking Git publication destination")
     self.check_git_rewrites(destination(self.push_url))
-    self.stage = "tag creation"
-    self.log("Creating annotated Git tag " + self.tag)
-    run(["git", "tag", "-a", self.tag, self.commit, "-m", "Release " + self.tag])
-    self.progress["local_tag"] = True
-    self.stage = "tag push"
-    self.log("Pushing Git tag " + self.tag)
-    self.progress["tag_push_attempted"] = True
-    run(["git", "push", "--no-follow-tags", "--no-force", self.push_url,
-         "refs/tags/" + self.tag + ":refs/tags/" + self.tag], capture=False, progress=self.waiting)
+    remote_commit = self.remote_tag_commit() if self.rerelease else None
+    if remote_commit and remote_commit != self.commit:
+      raise ReleaseError("Remote tag changed during the build; cannot re-release.")
+    if remote_commit:
+      self.log("Reusing remote Git tag " + self.tag)
+    else:
+      self.stage = "tag creation"
+      if self.local_tag:
+        if run(["git", "rev-parse", "refs/tags/" + self.tag + "^{commit}"]) != self.commit:
+          raise ReleaseError("Local tag changed during the build; cannot re-release.")
+        self.log("Reusing local Git tag " + self.tag)
+      else:
+        self.log("Creating annotated Git tag " + self.tag)
+        run(["git", "tag", "-a", self.tag, self.commit, "-m", "Release " + self.tag])
+      self.progress["local_tag"] = True
+      self.stage = "tag push"
+      self.log("Pushing Git tag " + self.tag)
+      self.progress["tag_push_attempted"] = True
+      run(["git", "push", "--no-follow-tags", "--no-force", self.push_url,
+           "refs/tags/" + self.tag + ":refs/tags/" + self.tag], capture=False, progress=self.waiting)
     self.progress["remote_tag"] = True
     self.stage = "release creation"
-    self.log("Creating Forgejo release " + self.tag)
+    self.log(("Updating" if self.existing_release else "Creating") + " Forgejo release " + self.tag)
     self.progress["release_attempted"] = True
     body = f"Commit: {self.commit}\nImage: {self.image}\nIndex digest: {self.index_digest}\nPlatforms: linux/amd64, linux/arm64\n"
     body += "\n" + json.dumps(self.images, indent=2)
-    result = self.api("POST", "/releases", {"201"}, {"tag_name": self.tag, "target_commitish": self.commit,
-                      "name": self.tag, "body": body, "draft": False, "prerelease": "-" in self.tag})
+    payload = {"name": self.tag, "body": body, "draft": False, "prerelease": "-" in self.tag}
+    if self.existing_release:
+      self.progress["release_id"] = self.existing_release["id"]
+      result = self.api("PATCH", "/releases/" + str(self.existing_release["id"]), {"200"}, payload)
+    else:
+      payload.update(tag_name=self.tag, target_commitish=self.commit)
+      result = self.api("POST", "/releases", {"201"}, payload)
     self.stage = "published release verification"
     self.release_url = result.get("html_url", "")
     https_url(self.release_url)
     self.release_id = result.get("id")
     if result.get("tag_name") != self.tag or type(self.release_id) is not int or self.release_id <= 0:
       raise ReleaseError("Forgejo returned an unexpected release tag or invalid ID.")
+    if self.existing_release and self.release_id != self.existing_release["id"]:
+      raise ReleaseError("Updated release ID does not match the existing release.")
     self.progress["release_id"] = self.release_id
+    old_assets = self.api("GET", f"/releases/{self.release_id}/assets", {"200"}, shape="array") if self.existing_release else []
     attachments = []
     for asset in self.assets:
       self.stage = "asset upload " + asset.name
+      for old in old_assets:
+        if old.get("name") == asset.name:
+          if type(old.get("id")) is not int or old["id"] <= 0:
+            raise ReleaseError("Existing attachment identity is invalid.")
+          self.log("Replacing existing release asset " + asset.name)
+          self.progress["asset_delete_attempted"] = asset.name
+          self.api("DELETE", f"/releases/{self.release_id}/assets/{old['id']}", {"204"}, shape="empty")
+          self.progress.setdefault("deleted_assets", []).append(asset.name)
       self.log(f"Uploading {asset.name} ({asset.stat().st_size / (1024 * 1024):.1f} MiB)")
       self.progress["upload_attempted"] = asset.name
       attachment = self.api("POST", f"/releases/{self.release_id}/assets?name=" + quote(asset.name, safe=""),
@@ -611,6 +725,8 @@ class Release:
     print("See docs/release.md recovery.", file=sys.stderr)
 
   def cleanup(self):
+    if self.build_only and self.stage == "complete":
+      return
     if self.images:
       self.log("Cleaning up temporary local image references")
     for image in self.images:
@@ -624,17 +740,25 @@ def main():
   if sys.argv[1:] in (["--help"], ["-h"]):
     print(HELP, end="")
     return 0
-  if len(sys.argv) != 2:
+  arguments = sys.argv[1:]
+  build_only = bool(arguments and arguments[0] == "--build-only")
+  rerelease = bool(arguments and arguments[0] == "--rerelease")
+  if build_only or rerelease:
+    arguments = arguments[1:]
+  if len(arguments) != 1:
     print(HELP, file=sys.stderr, end="")
     return 1
   os.umask(0o077)
   signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))
   with tempfile.TemporaryDirectory(prefix="baikal-release-") as temp:
-    release = Release(sys.argv[1], temp)
+    release = Release(arguments[0], temp, build_only=build_only, rerelease=rerelease)
     try:
       release.preflight()
       release.build()
       release.export()
+      if release.build_only:
+        release.save_local_build()
+        return 0
       release.publish_packages()
       release.publish()
       return 0

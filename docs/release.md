@@ -10,7 +10,7 @@ The selected Buildx builder must execute and load images for both `linux/amd64` 
 
 Allow enough disk space for two platform images, their uncompressed saves, compressed archives, and verification downloads. Forgejo and its reverse proxy must permit image pushes and large release attachments. Upload/download requests have a 30-minute timeout and a 120-second stalled-transfer bound.
 
-Project version is recorded in `VERSION`, separately from Baïkal's version. Release tags use lowercase `vMAJOR.MINOR.PATCH`, optionally followed by a prerelease suffix such as `v0.2.0-rc.1`. Commit the version change before releasing. Tracked and untracked source must be clean; ignored persistent data is excluded. Existing Git tags, releases, and final container version tags are rejected.
+Project version is recorded in `VERSION`, separately from Baïkal's version. Release tags use lowercase `vMAJOR.MINOR.PATCH`, optionally followed by a prerelease suffix such as `v0.2.0-rc.1`. Commit the version change before releasing. Tracked and untracked source must be clean; ignored persistent data and local `dist/` artifacts are excluded. An existing Git tag selects its tagged commit and prompts for re-release in a terminal; the default is a local rebuild. For a new Git tag, existing releases and final container version tags are rejected.
 
 Create a Forgejo token with permission to read the repository, create releases and attachments, and read/write container packages for the repository owner. Scope names depend on the Forgejo version. Store it in `$HOME/.config/forgejo/forgejo-token`. The script uses `git config --get user.name` as the registry login username. This value must be your Forgejo account username, not a display name or organization name; the token must belong to that account.
 
@@ -66,6 +66,26 @@ unset FORGEJO_TOKEN
 ```
 
 Progress logs appear immediately on stderr with elapsed time. They identify preflight checks, HTTP request paths/statuses, each platform build/export, package pushes, and asset uploads/downloads. Long-running commands report their current stage every 15 seconds. The final release summary stays on stdout; tokens, authentication headers, and raw server response bodies are not logged.
+
+### Rebuild an existing version locally
+
+Rerun the same command when the version tag already exists:
+
+```sh
+./scripts/release.sh v0.2.0
+```
+
+In a terminal, the script asks whether to rebuild and re-release the existing version. Answer `no` (the default) for a local rebuild. The script builds the tag's commit, even if `HEAD` has moved, and keeps both local platform image references. It saves new `.tar.gz` images, checksum files, and a `build.json` source/identity summary under `dist/<tag>/<run>/`. The configured native Compose image alias is updated. This mode needs no Forgejo token or registry login and performs no package, tag, release, or asset publication. A remote-only tag is resolved from the checked Git destination and its source objects fetched if needed.
+
+To build locally for a new version as well, use `./scripts/release.sh --build-only v0.2.0-local`. This explicit mode uses a local tag's commit when available, otherwise `HEAD`, and does not query remote tags. Each run has its own output directory; generated artifacts are ignored by Git.
+
+### Confirm a rebuild and re-release
+
+Answer `yes` to the existing-version prompt to rebuild the tagged source and publish it again. Forgejo credentials and package/release permissions are required. The versioned package index is replaced, the existing release metadata is updated, and matching image/archive checksum attachments are deleted and uploaded again. Unrelated attachments are retained. The Git tag's commit is preserved; conflicting local/remote tag commits are rejected.
+
+When stdin is redirected, the default remains a local rebuild. Use `./scripts/release.sh --rerelease v0.2.0` to request the confirmation prompt explicitly; it still requires `y` or `yes`. `--build-only` skips the prompt entirely.
+
+Re-release publication is not atomic. A later failure can leave a replaced package or missing/replaced attachments. Inspect the reported progress and retained recovery files before continuing; do not treat a partial re-release as a completed update.
 
 Forgejo identity comes from the effective `origin` push URL. Here, `ssh://git@git.lan/dev/baikal-docker.git` selects `https://git.lan`, repository `dev/baikal-docker`, and registry image `git.lan/dev/baikal-docker:v0.2.0`. SSH remotes use HTTPS port 443 independently of their SSH port; HTTPS remotes retain their port and API base path. Registry references use only the HTTPS authority, not its URL base path. Local filesystem remotes, multiple push destinations, clone URL mismatches, and second-pass Git rewrites to another destination are rejected.
 
@@ -131,7 +151,7 @@ Build/export failures leave no remote publication. Later failures report attempt
 - **Release creation failure:** the remote tag remains; the release may already exist after a lost response. Inspect it before creating the missing release for that same tag.
 - **Partial asset upload or verification failure:** inspect attachment names, sizes, commit, and digests. Use the retained files to upload only missing attachments through Forgejo's UI/API. Verify checksums first. Do not recreate the release, rewrite the tag, or replace already published assets automatically.
 
-No publication step is automatically retried or rolled back. Subprocess failures include bounded, redacted diagnostic context; API response bodies and credentials are not dumped into logs.
+No publication step is automatically retried or rolled back. Replacing a version or matching assets occurs only after explicit re-release confirmation. Subprocess failures include bounded, redacted diagnostic context; API response bodies and credentials are not dumped into logs.
 
 ## Verification
 
