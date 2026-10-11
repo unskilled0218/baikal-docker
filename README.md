@@ -93,3 +93,75 @@ docker compose ps
 
 The health check requests the admin endpoint and accepts the setup/login
 redirect before initialization. It checks HTTP availability, not a full DAV sync.
+
+## Build and release
+
+The Docker project's version is recorded in `VERSION` using semantic versioning.
+Release tags use `vMAJOR.MINOR.PATCH`, optionally with a prerelease suffix such as
+`v0.1.0-rc.1`. This version need not match the bundled Baïkal version. Commit the
+version change before releasing; the command requires a clean worktree, including
+untracked files. Ignored persistent data is excluded.
+
+Install Bash, Git, curl, Python 3, tar, Docker Engine, and the Docker Compose v2
+plugin. Configure access to the Docker daemon and Git tag-push permissions.
+Configure Git's author identity for annotated tags. The command builds committed
+source without starting the service or uploading an image to a registry. The
+image retains the configured Compose reference (`baikal-local:0.12.1`).
+
+Create a Forgejo token with permission to read the repository and create releases.
+Token scope names depend on your installed Forgejo version. In Bash:
+
+```bash
+export FORGEJO_URL='https://<forgejo-host>'
+export FORGEJO_REPOSITORY='dev/baikal-docker'
+export FORGEJO_CA_CERT='/path/to/forgejo-ca-bundle.pem'
+read -r -s -p 'Forgejo token: ' FORGEJO_TOKEN
+printf '\n'
+export FORGEJO_TOKEN
+./scripts/release.sh v0.1.0
+unset FORGEJO_TOKEN
+```
+
+Omit `FORGEJO_CA_CERT` to use system trust. The PEM bundle must trust the server
+certificate, and the certificate hostname must match `FORGEJO_URL`. HTTPS
+verification stays enabled. Base paths in the Forgejo URL are supported.
+SSH keys and SSH host-key trust for `origin` are separate from HTTPS trust.
+The effective origin push URL must match the API-advertised clone URL; multiple
+push destinations and SSH host aliases with different hostnames are rejected.
+
+The script builds an archive of one captured commit, records its immutable image
+ID, pushes only an annotated version tag, then creates and verifies the Forgejo
+release. The local image alias remains mutable; the recorded image ID identifies
+this build. It uses a frozen Compose configuration and excludes ambient Compose
+and interpolation variables and Forgejo credentials from Docker children.
+Docker connection/client settings (`DOCKER_*`, `BUILDKIT_*`, `HOME`,
+`XDG_CONFIG_HOME`, `SSH_AUTH_SOCK`), executable lookup, and proxy settings remain
+available. The token is supplied to curl through a private temporary header file.
+
+### Recovery
+
+After a failed push, the local tag remains. Inspect the remote tag first; only
+delete the local tag and rerun if remote publication did not occur.
+After a pushed tag and failed release creation, inspect the tag and Forgejo
+release, then create the missing release for that same tag through Forgejo's UI
+or API. A lost POST response can mean the release already exists; check before
+retrying. The command does not retry POST or delete published tags automatically.
+
+Post-creation verification can fail with a release already published. Inspect
+the release and remote tag's resolved commit before further action. Do not
+recreate the release or rewrite the tag automatically.
+
+### Verification
+
+OpenSSL is a test-only dependency. Tests use disposable Git remotes, real curl,
+a local HTTPS fixture, and fake Docker; they do not publish production releases.
+
+```sh
+bash -n scripts/release.sh
+python3 -m unittest discover -s tests
+git diff --check
+docker compose build baikal
+```
+
+A live release check requires an explicitly supplied disposable Forgejo
+repository, matching origin, valid HTTPS trust, a token, and a unique version tag.

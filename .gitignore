@@ -3,3 +3,4 @@
 /data/*
 !/data/.gitkeep
 /baikal-backup*.tar.gz
+__pycache__/
