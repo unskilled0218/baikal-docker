@@ -219,7 +219,7 @@ class Release:
     if self.stage == "tag push":
       print("Local tag remains; remote publication may need inspection. Check remote state before deleting the local tag and rerunning.", file=sys.stderr)
     elif self.stage == "release creation":
-      print("Remote tag remains; release may already exist. Inspect Forgejo before creating the missing release for the same tag. See README recovery.", file=sys.stderr)
+      print("Remote tag remains; release may already exist. Inspect Forgejo before creating the missing release for the same tag. See docs/release.md recovery.", file=sys.stderr)
     elif self.stage == "published release verification":
       print("Release is already published. Inspect the release and remote tag commit; do not recreate the release or rewrite the tag automatically.", file=sys.stderr)
 

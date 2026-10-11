@@ -1,0 +1,72 @@
+# Operations
+
+Run Compose commands from the project directory. See [quick start](../README.md) for initial setup.
+
+## Network configuration
+
+The service listens on all host interfaces (`0.0.0.0`) on port
+**8080**, making it available on your LAN.
+
+The `/.well-known/caldav` and `/.well-known/carddav` discovery URLs redirect to `/dav.php`.
+
+For access over the Internet, put an HTTPS reverse proxy in front of the service.
+The proxy must preserve the original `Host` and `Authorization` headers and
+allow DAV methods such as `PROPFIND`, `REPORT`, `PUT`, and `DELETE`.
+
+## Storage and backups
+
+Two local folders beside `docker-compose.yml` are bind-mounted into the container
+and persist across container rebuilds and replacements:
+
+- `config/`: application configuration (`/var/www/baikal/config`).
+- `data/`: SQLite database and other persistent data (`/var/www/baikal/Specific`).
+
+Docker Compose creates these folders if they are missing. On startup, the
+container creates `data/db/` and sets both folders' ownership to `www-data`
+so Baïkal can write its configuration and database.
+
+If you previously ran the named-volume setup, stop the old container and copy
+the contents of its `baikal_config` and `baikal_data` volumes into `config/`
+and `data/`, respectively, before starting this setup with existing data.
+
+Only Baïkal's `html` directory is served by Apache; configuration and database
+files are outside the document root.
+
+For a consistent backup, stop the service while archiving both folders:
+
+```sh
+docker compose stop baikal
+docker compose run --rm --no-deps --entrypoint tar baikal \
+  -czf - -C /var/www/baikal config Specific > baikal-backup.tar.gz
+docker compose start baikal
+```
+
+Both `docker compose down` and `docker compose down -v` leave these local
+folders intact. Deleting `config/` or `data/` removes the stored configuration
+or calendar/contact data.
+
+## Updates
+
+To pick up PHP/Apache base-image updates:
+
+```sh
+docker compose build --pull
+docker compose up -d
+```
+
+To upgrade Baïkal, back up first, then update `BAIKAL_VERSION`,
+`BAIKAL_SHA256`, and the local image tag in `docker-compose.yml` using the
+version and release-asset digest from the
+[official releases](https://github.com/sabre-io/Baikal/releases).
+Rebuild with the commands above, then open `/admin/` and complete any
+database migration requested by Baïkal. Updates are explicit rather than automatic.
+
+## Logs and status
+
+```sh
+docker compose logs -f baikal
+docker compose ps
+```
+
+The health check requests the admin endpoint and accepts the setup/login
+redirect before initialization. It checks HTTP availability, not a full DAV sync.
