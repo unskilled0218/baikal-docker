@@ -1,0 +1,62 @@
+# Implemented
+
+## Changes
+
+- Created new branch `2-multiarch-image-publication` from `main`; no existing branch was reused.
+- Extended `scripts/release.py` to build `linux/amd64` and `linux/arm64` from one committed Git archive with frozen Compose configurations, a captured builder, unique staging references, and source/revision/version labels. Both builds and exports complete before any remote publication.
+- Added registry preflight, token-user discovery, stdin-only login, secure daemon/CIDR checks, private Docker credentials with preserved selected context, and client CA wiring through `SSL_CERT_FILE`. A blank target auth entry prevents Docker's automatic native credential-store discovery; inherited credentials and helpers are not imported or modified.
+- Added SHA-256-verified, architecture-named `.tar.gz` saves and `.tar.gz.sha256` files. Archive validation checks configuration, platform, provenance, saved reference, referenced members, content-addressed bytes, and uncompressed layer/rootfs digests, including legacy layer paths without content-addressed names. Producer engine IDs and saved configuration digests remain distinct.
+- Added platform package pushes, runnable child selection from staging indexes with attestations, configuration-digest comparisons, digest-pinned multi-platform manifest assembly, final index verification, and verified Forgejo repository/package association.
+- Extended the Forgejo adapter for JSON objects, JSON arrays, empty package-link success, multipart attachment uploads, and streamed same-origin binary downloads. Release creation records the source, platforms, engine/configuration/manifest/index identities, saved references, filenames, and compressed checksums. All four assets are listed, downloaded, and verified before success.
+- Fixed repeated Git URL rewriting at the touched publication boundary with isolated local probe configuration and checks for both fetch and push resolution. Recheck the destination after package publication and before tag creation. Git subprocesses cannot be redirected by inherited worktree/index environment variables.
+- Added stage-specific, bounded, redacted subprocess diagnostics and credential-free recovery files after attempted publication. Interruptions clean credential files/client configuration, preserve recovery assets, and remove only per-run local image references. Published objects are not automatically retried, deleted, or overwritten.
+- Added `scripts/release_support.py` as a focused internal helper for subprocess diagnostics, streaming hashes, digest validation, and Docker archive validation. This keeps transport orchestration in `release.py` and archive/diagnostic details separate without adding dependencies or a framework.
+- Updated `docs/release.md` and the README documentation link for prerequisites, registry and daemon trust, Packages pulls, portable archive loading, staging references, partial recovery, and verification.
+- Updated project `VERSION` from `0.1.0` to `0.2.0`. Baïkal remains `0.12.1`, with the existing Dockerfile, checksum, and native Compose image alias unchanged.
+
+## Automated verification
+
+- `bash -n scripts/release.sh`: passed.
+- `python3 -m unittest discover -s tests`: passed, 77 tests, approximately 280 seconds on the final full run. Focused real-client TLS/OCI assembly and Git rewrite checks also passed while developing the added cases.
+- `git diff --check`: passed.
+- `./scripts/release.sh --help`: passed with updated multiarchitecture publication usage.
+- Integration tests run the actual entry point with disposable Git remotes, real curl, a local HTTPS Forgejo-shaped fixture, real multipart parsing, compressed archive/checksum bytes, and a controlled Docker implementation. They assert two-build/export ordering, immutable identities, registry index membership, package association, Git tag commits, all uploads/downloads, credentials, cleanup, and partial states.
+- Failure coverage includes missing execution support, registry login/authentication and existing versions, both-platform build/export failures, wrong image platform, inspection/alias failures, compression/checksum failures, missing archive members, each package push, configuration mismatch, ambiguous indexes, final index push/verification, package linking, Git push, release creation, each of four asset uploads, HTTP 413, wrong attachment size/list shape, missing assets, corrupt downloads, and resolved tag mismatch.
+- Real Git regressions verify chained rewrite rejection before API/build calls and rejection of a rewrite added after building/package publication. Copying an unrelated credential-bearing rewrite does not expose that credential in subprocess arguments. Existing fetch/push URL separation, normal rewriting, tag conflicts, and tag-following isolation remain covered.
+- A controlled SIGTERM during package push confirms interruption reporting, credential configuration cleanup, credential-free recovery, and no Git publication.
+- Consumer-load fixtures assign a different consumer engine ID while restoring the saved reference and configuration/platform/revision. Retagging through the saved reference succeeds independently of the producer ID. Classic-style producer IDs and staging indexes with attestations are covered separately.
+- Real Docker CLI/Buildx registry inspection against a local HTTPS OCI-shaped fixture proves that the supplied `.crt` through `SSL_CERT_FILE` works, absent trust fails, and a trusted wrong-hostname certificate fails. Real `docker manifest create` also accepted the OCI runnable child and created its local manifest list without publishing it. The fixture uses a locally resolvable non-localhost hostname because Buildx treats `localhost` as a plain-HTTP registry. No daemon settings were modified for these checks.
+
+## Real build and archive verification
+
+Ran the new build/export stages against captured committed source `bd0b1f4731ed2b4d110578b6d1c12aa8eb66eace`, using test version labels `v0.2.0-verify`. This checks the new implementation against the committed Dockerfile/Compose inputs, which this task does not change. It did not create a Git tag, registry package, or Forgejo release.
+
+- Both AMD64 and ARM64 builds passed the Dockerfile's upstream archive checksum, PHP extension, and vendor autoloader checks.
+- Both compressed archives passed `sha256sum --check` and loaded successfully with real `docker image load` on the current containerd image store. Restored references retained their architecture and captured revision label.
+- Both platform images passed separate PHP extension/autoloader runtime checks and ephemeral Apache admin requests, returning HTTP 302 before setup. The containers had no production bind mounts or published host ports and were removed after verification.
+- Temporary image references and archive files were cleaned. The native configured alias remains available. No dependency installation, privileged builder setup, or production service start occurred.
+
+### AMD64
+
+- Producer/loaded engine ID: `sha256:4caa9dfbb9466ad6e49281bbd527d8269796d2ff0b4e8f73b41a430e64a442b6`.
+- Configuration digest: `sha256:a3fc4efe20a168907c784e4b80cd88c83bc407edaf57ff20373cbd7d013e49f6`.
+- Compressed archive SHA-256: `bb1e8534d7ed9f775921a5f1c0428f6e08a8a0b95fc343cc91dece7e68e92690`.
+
+### ARM64
+
+- Producer/loaded engine ID: `sha256:4722f5f75976447e1a3804f0638a7dcbd69798cbfb3daf26ace9ccca9055536d`.
+- Configuration digest: `sha256:ddadda88b4584c7e49ecd99c5ce4533cb560138c9cdeb54b000eb50cee4eb342`.
+- Compressed archive SHA-256: `d4eba012690a95193581c46010141636da0b34e4aaa06a08876c45d0281d36a5`.
+
+## Remaining live verification prerequisites
+
+- Production package/release publication was not run: this task does not supply an authorized disposable Forgejo namespace or authorize publishing a new production version. An authorized new version or disposable project, suitable user/repository/package scopes, attachment quota, and daemon registry CA trust are needed for that live check. Existing `v0.1.0` was not changed.
+- Registry login/push, multi-platform index publication, package association, and release attachments pass the disposable orchestration fixture, but are not claimed as live-server results for this feature.
+- Real cross-store loading on a classic Docker store remains unverified because the available daemon uses containerd. Its identity difference is covered by consumer-load fixtures, and real containerd archive loading passed.
+- A real daemon-backed negative-TLS experiment requires a separate controlled daemon/registry trust environment. It was not provided or configured. Daemon security preflight has explicit insecure-entry, CIDR, missing-metadata, and remote-boundary tests; real Docker-client negative TLS checks passed independently.
+
+## Implementation decisions
+
+Python 3.11 or newer is now explicit because streaming `hashlib.file_digest` is used. The current raw/gzip saved-layer formats are supported; zstd-compressed saves fail explicitly before publication rather than requiring an undeclared decompression dependency. Unique remote staging tags are retained, while corresponding local temporary references are cleaned; the public version index uses immutable runnable child digests. Retained recovery directories contain only image artifacts and a credential-free state summary and may be removed by normal system temporary-file cleanup, so documentation advises copying needed files to durable storage.
+
+The plan's "ephemeral Git remote configuration" uses a temporary bare repository with the effective URL rewrite rules copied into its private local configuration, rather than passed as command arguments that might contain unrelated Git credentials. Inspection showed that `git -c remote.<name>.url=... remote get-url <name>` alone does not recognize an otherwise unconfigured remote. The isolated probe preserves the intended second-resolution check without changing project Git configuration.

@@ -22,4 +22,4 @@ Use **http://<docker-host-ip>:8080/dav.php/** for CalDAV/CardDAV clients with th
 ## Documentation
 
 - [Operations](docs/operations.md): network configuration, storage, backups, updates, and logs.
-- [Build and release](docs/release.md): Forgejo setup, CA trust, release command, recovery, and verification.
+- [Build and release](docs/release.md): AMD64/ARM64 packages, downloadable images/checksums, CA trust, and recovery.

@@ -1,39 +1,49 @@
 # Build and release
 
-Run commands from the project directory. See [quick start](../README.md) for running Baïkal.
+Run commands from the project directory. See [quick start](../README.md) for running Baïkal locally.
 
 ## Requirements
 
-Install Bash, Git, curl, Python 3, tar, Docker Engine, and the Docker Compose v2 plugin. Configure Docker daemon access, Git author identity, and permission to push tags to `origin`.
+Install Bash, Git, curl, Python **3.11 or newer**, tar, Docker Engine, Docker Compose v2, and Docker Buildx. Configure Docker daemon access, Git author identity, and permission to push tags to `origin`.
 
-The Docker project's version is recorded in `VERSION` using semantic versioning. Release tags use `vMAJOR.MINOR.PATCH`, optionally with a prerelease suffix such as `v0.1.0-rc.1`. This version need not match the bundled Baïkal version. Commit the version change before releasing. The command requires a clean tracked and untracked worktree; ignored persistent data is excluded.
+The selected Buildx builder must execute and load images for both `linux/amd64` and `linux/arm64`. Check it with `docker buildx inspect`. Use native builder nodes or administrator-installed ARM64 emulation on an AMD64 host. The release script selects the inspected builder explicitly; it does not install emulation, change daemon settings, or create privileged builders. Drivers that do not load the built image into the selected daemon are unsupported.
 
-Create a Forgejo token with permission to read the repository and create releases. Token scope names depend on your Forgejo version. Store the token in `$HOME/.config/forgejo/forgejo-token`.
+Allow enough disk space for two platform images, their uncompressed saves, compressed archives, and verification downloads. Forgejo and its reverse proxy must permit image pushes and large release attachments. Upload/download requests have a 30-minute timeout and a 120-second stalled-transfer bound.
+
+Project version is recorded in `VERSION`, separately from Baïkal's version. Release tags use lowercase `vMAJOR.MINOR.PATCH`, optionally followed by a prerelease suffix such as `v0.2.0-rc.1`. Commit the version change before releasing. Tracked and untracked source must be clean; ignored persistent data is excluded. Existing Git tags, releases, and final container version tags are rejected.
+
+Create a Forgejo token with permission to read the token user's profile, read the repository, create releases and attachments, and read/write container packages for the repository owner. Scope names depend on the Forgejo version. Store it in `$HOME/.config/forgejo/forgejo-token`. The script obtains the login name from the token user; an organization repository owner is not used as a login name.
 
 ## CA trust
 
-For a custom Forgejo CA, choose either system trust or an explicit certificate file. The `.crt` file must contain a PEM-encoded CA certificate or bundle that trusts the server certificate. The certificate hostname must match the connected Git remote's hostname. HTTPS verification stays enabled.
+The `.crt` must contain a PEM-encoded CA certificate or bundle that trusts Forgejo, with a certificate hostname matching the connected Git remote. HTTPS verification remains enabled.
 
 ### Install the CA
 
-Install the CA in the environment running the release command. On Debian/Ubuntu, with `ca-certificates` installed, run these commands with administrator permissions:
+On Debian/Ubuntu, install `ca-certificates` and run these commands with administrator permissions in the environment running the release command:
 
 ```sh
 cp /path/to/forgejo-ca.crt /usr/local/share/ca-certificates/forgejo-ca.crt
 update-ca-certificates
 ```
 
-Omit `FORGEJO_CA_CERT` when system trust already validates Forgejo's certificate.
+Omit `FORGEJO_CA_CERT` when that environment's system trust already validates Forgejo.
 
 ### Use FORGEJO_CA_CERT
 
-Make the `.crt` available in the environment running the release command and set its path:
+Alternatively, make the `.crt` available in the command's environment:
 
 ```bash
 export FORGEJO_CA_CERT='/path/to/forgejo-ca.crt'
 ```
 
-Installing the CA on a container's host does not update the container's trust store. Install it inside the container, or mount the `.crt` into the container and use its container path for `FORGEJO_CA_CERT`.
+The script supplies the bundle to curl and to applicable Docker CLI registry commands through `SSL_CERT_FILE`. It does not pass the certificate setting or release credentials into the image build.
+
+Docker daemon-backed login/push uses the **daemon's** trust configuration. Install the CA on the daemon host, typically as `/etc/docker/certs.d/<registry-authority>/ca.crt`, and apply the administrator-required daemon reload/restart procedure. Builders also need trust for any endpoints they contact. Neither `FORGEJO_CA_CERT` nor a client environment setting configures a remote daemon.
+
+Installing a CA on a container's host does not update the container's trust store. Install it inside the client container, or mount the `.crt` and use its container path. Configure daemon trust separately on the Docker host. Preflight rejects a target configured as an insecure registry, a target resolving inside an insecure-registry CIDR, or unverifiable daemon security information. Remote daemon DNS requires an explicitly secure target entry or a directly verifiable IP authority.
+
+SSH keys and SSH host-key trust for Git remain separate from HTTPS trust.
 
 ## Release
 
@@ -41,35 +51,84 @@ In Bash:
 
 ```bash
 export FORGEJO_TOKEN="$(<"$HOME/.config/forgejo/forgejo-token")"
-./scripts/release.sh v0.1.0
+./scripts/release.sh v0.2.0
 unset FORGEJO_TOKEN
 ```
 
-The Forgejo address and owner/repository are derived from the effective `origin` push URL. For this project, `ssh://git@git.lan/dev/baikal-docker.git` selects `https://git.lan` and `dev/baikal-docker`. SSH remotes use HTTPS port 443 for the API, independently of the SSH port. HTTPS remotes preserve their port and any base path before `owner/repository`. Local filesystem and other remote transports are rejected.
+Forgejo identity comes from the effective `origin` push URL. Here, `ssh://git@git.lan/dev/baikal-docker.git` selects `https://git.lan`, repository `dev/baikal-docker`, and registry image `git.lan/dev/baikal-docker:v0.2.0`. SSH remotes use HTTPS port 443 independently of their SSH port; HTTPS remotes retain their port and API base path. Registry references use only the HTTPS authority, not its URL base path. Local filesystem remotes, multiple push destinations, clone URL mismatches, and second-pass Git rewrites to another destination are rejected.
 
-SSH keys and SSH host-key trust are separate from HTTPS trust. The push URL must match the API-advertised clone URL. Multiple push destinations and SSH host aliases with different hostnames are rejected.
+The command performs these stages:
 
-The command builds an archive of one captured commit, records its immutable image ID, pushes only its annotated version tag, then creates and verifies the Forgejo release. It does not start the service or upload an image to a registry. The image retains the configured Compose reference (`baikal-local:0.12.1`). The alias remains mutable; the recorded image ID identifies this build.
+1. Build both platforms from one captured Git archive and inspect their platform/provenance labels.
+2. Save and validate both images, compress them, and compute checksums before any remote publication.
+3. Push unique platform staging references, verify their runnable manifest/configuration digests, and publish the versioned AMD64/ARM64 index.
+4. Verify the package is associated with the connected repository's Packages tab.
+5. Push the annotated version tag, create the release, and upload four assets.
+6. Download and verify the assets, index, and remotely resolved Git tag before reporting success.
 
-The build uses frozen Compose configuration and excludes ambient Compose variables, interpolation variables, and Forgejo credentials from Docker children. Docker connection/client settings (`DOCKER_*`, `BUILDKIT_*`, `HOME`, `XDG_CONFIG_HOME`, `SSH_AUTH_SOCK`), executable lookup, and proxy settings remain available. The token reaches curl through a private temporary header file.
+Assets are named `baikal-docker-v0.2.0-linux-amd64.tar.gz`, `baikal-docker-v0.2.0-linux-arm64.tar.gz`, and one `.sha256` file for each. The release records the commit, index digest, runnable manifest digests, configuration digests, producer engine IDs, saved staging references, and compressed checksums. These digest types are distinct; producer engine IDs are not portable consumer-side load handles.
+
+The versioned image selects the host platform automatically. Staging tags include the version, architecture, and a unique run identifier. They remain in Packages to anchor the published content and enable recovery. Preflight/rechecks avoid replacing known versions, but registry tags have no compare-and-swap guarantee; serialize publications for the same version.
+
+The native image retains local alias `baikal-local:0.12.1`. Publication starts no application container and uses no production bind mounts. Build children exclude ambient Compose/interpolation variables and Forgejo credentials. Registry login uses stdin and a private temporary Docker configuration with only the selected connection/context, leaving existing Docker credentials and credential helpers untouched. Archive validation supports raw and gzip-compressed saved layers and compares their uncompressed bytes with the configuration's rootfs digests.
+
+## Pull a package
+
+For private packages, authenticate with a package-read token through stdin:
+
+```bash
+printf '%s' "$(<"$HOME/.config/forgejo/forgejo-token")" | docker login git.lan --username <your-login> --password-stdin
+docker pull git.lan/dev/baikal-docker:v0.2.0
+```
+
+Use `docker pull --platform linux/arm64 git.lan/dev/baikal-docker:v0.2.0` for explicit ARM64 selection. Use `git.lan/dev/baikal-docker@sha256:<index-digest>` to pin the release's immutable index.
+
+To use the native pulled image with the existing Compose file:
+
+```sh
+docker image tag git.lan/dev/baikal-docker:v0.2.0 baikal-local:0.12.1
+docker compose up -d --no-build
+```
+
+## Load a release archive
+
+Download the archive for your architecture and its checksum into the same directory:
+
+```sh
+sha256sum --check baikal-docker-v0.2.0-linux-arm64.tar.gz.sha256
+gzip -dc baikal-docker-v0.2.0-linux-arm64.tar.gz | docker load
+```
+
+Loading restores the exact saved staging reference recorded in the release and archive. Inspect that reference on the consumer daemon and check its OS, architecture, revision, and version labels. Then tag the restored reference as the local alias:
+
+```sh
+docker image inspect '<saved-reference-from-release>'
+docker image tag '<saved-reference-from-release>' baikal-local:0.12.1
+docker compose up -d --no-build
+```
+
+Do not tag the producer's engine ID unless it also exists on your daemon. A classic image store and a containerd store may assign different engine identities to the same runnable configuration.
 
 ## Recovery
 
-After a failed push, the local tag remains. Inspect the remote tag first. Delete the local tag and rerun only if remote publication did not occur.
+Build/export failures leave no remote publication. Later failures report attempted/completed package references, index publication, tag push, release creation, and asset uploads. The script preserves both archives, their checksums, and a credential-free `state.json` under a private `baikal-release-recovery-*` temporary directory and prints its path. Copy these files to durable storage if needed; normal system temporary-file cleanup can remove them. Authenticated client configuration and token headers are never retained there.
 
-After a pushed tag and failed release creation, inspect both the tag and Forgejo release. Create a missing release for that same tag through Forgejo's UI or API. A lost POST response can mean the release already exists; check before retrying. The command does not retry POST or delete published tags automatically.
+- **Platform push or index failure:** inspect staging references and digests. Published packages remain; do not overwrite a version or assume that a lost push response means nothing was published.
+- **Index published, Git tag absent:** inspect the package/index and captured commit before completing the tag/release manually. Package-link failures also require checking the repository association.
+- **Git push failure:** the local tag remains, and the remote may have received it. Check remote state before deleting a local-only tag or rerunning.
+- **Release creation failure:** the remote tag remains; the release may already exist after a lost response. Inspect it before creating the missing release for that same tag.
+- **Partial asset upload or verification failure:** inspect attachment names, sizes, commit, and digests. Use the retained files to upload only missing attachments through Forgejo's UI/API. Verify checksums first. Do not recreate the release, rewrite the tag, or replace already published assets automatically.
 
-Post-creation verification can fail with a release already published. Inspect the release and remote tag's resolved commit before further action. Do not recreate the release or rewrite the tag automatically.
+No publication step is automatically retried or rolled back. Subprocess failures include bounded, redacted diagnostic context; API response bodies and credentials are not dumped into logs.
 
 ## Verification
 
-OpenSSL is a test-only dependency. Tests use disposable Git remotes, real curl, a local HTTPS fixture, and fake Docker; they do not publish production releases.
+Tests require OpenSSL and Docker CLI in addition to the release tools. Tests use disposable Git/HTTPS/OCI-shaped fixtures, fake Docker for orchestration, and real curl and Docker-client TLS inspection. They do not require daemon changes or publish production releases.
 
 ```sh
 bash -n scripts/release.sh
 python3 -m unittest discover -s tests
 git diff --check
-docker compose build baikal
 ```
 
-A live release check requires an explicitly supplied disposable Forgejo repository, matching origin, valid HTTPS trust, a token, and a unique version tag.
+Real build verification must exercise both platforms, `sha256sum --check`, `docker load`, PHP extensions/autoloading, and an ephemeral Apache admin request without production bind mounts. Live publication verification needs a disposable Forgejo project/package namespace or an explicitly authorized new project version, package/release permissions, and valid client/daemon CA trust. Record classic-store or daemon negative-TLS checks as unavailable if the required separate environment is not provided.
