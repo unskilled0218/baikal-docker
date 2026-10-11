@@ -109,17 +109,34 @@ source without starting the service or uploading an image to a registry. The
 image retains the configured Compose reference (`baikal-local:0.12.1`).
 
 Create a Forgejo token with permission to read the repository and create releases.
-Token scope names depend on your installed Forgejo version. Store the token in `$HOME/.config/forgejo/forgejo-token`. In Bash:
+Token scope names depend on your installed Forgejo version. Store the token in `$HOME/.config/forgejo/forgejo-token`.
+
+For a custom Forgejo CA, choose either system trust or an explicit certificate file:
+
+- **Install the CA in the environment running the release command.** On Debian/Ubuntu, with `ca-certificates` installed, run the following with administrator permissions, then omit `FORGEJO_CA_CERT`:
+
+  ```sh
+  cp /path/to/forgejo-ca.crt /usr/local/share/ca-certificates/forgejo-ca.crt
+  update-ca-certificates
+  ```
+
+- **Use `FORGEJO_CA_CERT`.** Make the PEM-encoded `.crt` CA certificate or bundle available in that environment and set its path:
+
+  ```bash
+  export FORGEJO_CA_CERT='/path/to/forgejo-ca.crt'
+  ```
+
+If the release command runs inside a container, installing the CA on the host alone does not update the container's trust store. Install it inside the container, or mount the `.crt` into the container and use its container path for `FORGEJO_CA_CERT`. Omit the variable when system trust already validates Forgejo's certificate.
+
+Release in Bash:
 
 ```bash
-export FORGEJO_CA_CERT='/path/to/forgejo-ca.crt'
 export FORGEJO_TOKEN="$(<"$HOME/.config/forgejo/forgejo-token")"
 ./scripts/release.sh v0.1.0
 unset FORGEJO_TOKEN
 ```
 
-Omit `FORGEJO_CA_CERT` to use system trust. The `.crt` file must contain a PEM-encoded CA certificate or bundle that trusts the server
-certificate, and the certificate hostname must match the connected Git remote's hostname. HTTPS
+The CA must trust the server certificate, and the certificate hostname must match the connected Git remote's hostname. HTTPS
 verification stays enabled. The Forgejo address and owner/repository are derived
 from the effective `origin` push URL; no separate URL or repository settings are needed.
 For this project, `ssh://git@git.lan/dev/baikal-docker.git` selects
