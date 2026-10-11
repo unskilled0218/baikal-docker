@@ -47,19 +47,16 @@ or calendar/contact data.
 
 ## Updates
 
-To pick up PHP/Apache base-image updates:
+To update the deployed image, select the desired Forgejo project version in `docker-compose.yml`, then pull and restart:
 
 ```sh
-docker compose build --pull
-docker compose up -d
+docker compose pull baikal
+docker compose up -d --no-build
 ```
 
-To upgrade Baïkal, back up first, then update `BAIKAL_VERSION`,
-`BAIKAL_SHA256`, and the local image tag in `docker-compose.yml` using the
-version and release-asset digest from the
-[official releases](https://github.com/sabre-io/Baikal/releases).
-Rebuild with the commands above, then open `/admin/` and complete any
-database migration requested by Baïkal. Updates are explicit rather than automatic.
+Back up before upgrading Baïkal. After deploying a newer image, open `/admin/` and complete any requested database migration. Updates are explicit rather than automatic.
+
+For maintainers building a new release, update `BAIKAL_VERSION` and `BAIKAL_SHA256` in the retained Compose build configuration using the version and release-asset digest from the [official releases](https://github.com/sabre-io/Baikal/releases). Use `docker compose build --pull baikal` to refresh PHP/Apache base images, then follow [build and release](release.md) to publish a new project version. The Compose image tag identifies the project release, separately from the bundled Baïkal version.
 
 ## Logs and status
 

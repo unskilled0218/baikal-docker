@@ -102,7 +102,7 @@ Assets are named `baikal-docker-v0.2.0-linux-amd64.tar.gz`, `baikal-docker-v0.2.
 
 The versioned image selects the host platform automatically. Staging tags include the version, architecture, and a unique run identifier. They remain in Packages to anchor the published content and enable recovery. Preflight/rechecks avoid replacing known versions, but registry tags have no compare-and-swap guarantee; serialize publications for the same version.
 
-The native image retains local alias `baikal-local:0.12.1`. Publication starts no application container and uses no production bind mounts. Build children exclude ambient Compose/interpolation variables and Forgejo credentials. Registry login uses stdin and a private temporary Docker configuration with only the selected connection/context, leaving existing Docker credentials and credential helpers untouched. Archive validation supports raw and gzip-compressed saved layers and compares their uncompressed bytes with the configuration's rootfs digests.
+The native image is tagged with the configured Compose image reference (`git.lan/dev/baikal-docker:v0.2.0`). The Compose build configuration remains the release build's source of truth; normal startup pulls the published image. Publication starts no application container and uses no production bind mounts. Build children exclude ambient Compose/interpolation variables and Forgejo credentials. Registry login uses stdin and a private temporary Docker configuration with only the selected connection/context, leaving existing Docker credentials and credential helpers untouched. Archive validation supports raw and gzip-compressed saved layers and compares their uncompressed bytes with the configuration's rootfs digests.
 
 ## Pull a package
 
@@ -115,10 +115,10 @@ docker pull git.lan/dev/baikal-docker:v0.2.0
 
 Use `docker pull --platform linux/arm64 git.lan/dev/baikal-docker:v0.2.0` for explicit ARM64 selection. Use `git.lan/dev/baikal-docker@sha256:<index-digest>` to pin the release's immutable index.
 
-To use the native pulled image with the existing Compose file:
+To use the published image with the existing Compose file:
 
 ```sh
-docker image tag git.lan/dev/baikal-docker:v0.2.0 baikal-local:0.12.1
+docker compose pull baikal
 docker compose up -d --no-build
 ```
 
@@ -135,8 +135,8 @@ Loading restores the exact saved staging reference recorded in the release and a
 
 ```sh
 docker image inspect '<saved-reference-from-release>'
-docker image tag '<saved-reference-from-release>' baikal-local:0.12.1
-docker compose up -d --no-build
+docker image tag '<saved-reference-from-release>' git.lan/dev/baikal-docker:v0.2.0
+docker compose up -d --no-build --pull never
 ```
 
 Do not tag the producer's engine ID unless it also exists on your daemon. A classic image store and a containerd store may assign different engine identities to the same runnable configuration.

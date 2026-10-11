@@ -1,13 +1,14 @@
 # Baïkal with Docker Compose
 
-Runs [Baïkal](https://sabre.io/baikal/) **0.12.1** with Apache, PHP 8.4, and SQLite. Builds locally from the official upstream archive with SHA-256 verification.
+Runs [Baïkal](https://sabre.io/baikal/) **0.12.1** with Apache, PHP 8.4, and SQLite using the AMD64/ARM64 image published in Forgejo Packages at `git.lan`.
 
 ## Quick start
 
-Install Docker Engine and the Docker Compose v2 plugin. From the project directory:
+Install Docker Engine and the Docker Compose v2 plugin. Configure Docker daemon trust for `git.lan` and [registry login](docs/release.md#pull-a-package) if the package is private. From the project directory:
 
 ```sh
-docker compose up -d --build
+docker compose pull baikal
+docker compose up -d --no-build
 docker compose ps
 ```
 
