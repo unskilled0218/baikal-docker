@@ -14,6 +14,7 @@ import socket
 import sys
 import tarfile
 import tempfile
+import time
 from urllib.parse import quote, urlsplit
 
 if __package__:
@@ -134,6 +135,14 @@ class Release:
     self.publication_started = False
     self.docker_env = docker_environment()
     self.pub_env = None
+    self.started = time.monotonic()
+
+  def log(self, message):
+    elapsed = time.monotonic() - self.started
+    print(sanitized(f"[release +{elapsed:.0f}s] {message}"), file=sys.stderr, flush=True)
+
+  def waiting(self):
+    self.log("Still running: " + self.stage)
 
   def api(self, method, path, expected, payload=None, *, shape="object", upload=None, download=None):
     if path.startswith("https://"):
@@ -160,10 +169,14 @@ class Release:
       escaped = str(upload).replace("\\", "\\\\").replace('"', '\\"')
       args += ["--form", 'attachment=@"' + escaped + '"']
     args += [url]
+    endpoint = urlsplit(url).path
+    self.log(f"Forgejo {method} {endpoint}")
     try:
-      status = run(args, env={k: v for k, v in os.environ.items() if not k.startswith("FORGEJO_")})
+      status = run(args, env={k: v for k, v in os.environ.items() if not k.startswith("FORGEJO_")},
+                   progress=self.waiting)
     except CommandError as error:
       raise ReleaseError("Forgejo transport/TLS request failed: " + str(error)) from None
+    self.log(f"Forgejo {method} {endpoint}: HTTP {status}")
     if status not in expected:
       endpoint = urlsplit(url).path
       hint = ""
@@ -187,6 +200,7 @@ class Release:
     return result
 
   def preflight(self):
+    self.log("Checking release prerequisites and clean source")
     if sys.version_info < (3, 11):
       raise ReleaseError("Python 3.11 or newer is required.")
     for tool in ("bash", "git", "curl", "python3", "tar", "docker"):
@@ -208,6 +222,7 @@ class Release:
     if run(["git", "status", "--porcelain", "--untracked-files=all"]):
       raise ReleaseError("Release requires a clean tracked and untracked worktree.")
     self.commit = run(["git", "rev-parse", "HEAD"])
+    self.log("Captured source commit " + self.commit)
     urls = run(["git", "remote", "get-url", "--push", "--all", "origin"]).splitlines()
     if len(urls) != 1:
       raise ReleaseError("Origin must have exactly one effective push destination.")
@@ -223,7 +238,8 @@ class Release:
     self.package_path = "/api/v1/packages/" + quote(owner, safe="") + "/container/" + quote(name.lower(), safe="")
     if run(["git", "tag", "--list", self.tag]):
       raise ReleaseError("Version tag already exists locally.")
-    if run(["git", "ls-remote", "--tags", self.push_url, "refs/tags/" + self.tag]):
+    self.log("Checking remote Git tag " + self.tag)
+    if run(["git", "ls-remote", "--tags", self.push_url, "refs/tags/" + self.tag], progress=self.waiting):
       raise ReleaseError("Version tag already exists remotely.")
     repository = self.api("GET", "", {"200"})
     advertised = repository.get("ssh_url" if identity[0] == "ssh" else "clone_url")
@@ -246,6 +262,7 @@ class Release:
     self.configure_docker(login, token)
     self.ensure_unused_version()
     self.check_package_association()
+    self.log("Preflight passed")
 
   def check_git_rewrites(self, identity):
     # get-url requires a locally configured remote; command-line -c alone is not sufficient.
@@ -274,6 +291,7 @@ class Release:
         raise ReleaseError("Captured origin push URL changes on a second Git rewrite resolution.")
 
   def configure_docker(self, login, token):
+    self.log("Checking Docker, builder platforms, and registry TLS configuration")
     run(["docker", "compose", "version"], env=self.docker_env)
     run(["docker", "buildx", "version"], env=self.docker_env)
     builder = run(["docker", "buildx", "inspect"], env=self.docker_env)
@@ -283,6 +301,7 @@ class Release:
     if not name or any("linux/" + arch not in supported for arch in ARCHITECTURES):
       raise ReleaseError("Selected Buildx builder requires AMD64 and ARM64 execution support.")
     self.builder = name[1]
+    self.log("Selected builder " + self.builder + " for linux/amd64 and linux/arm64")
     info = json.loads(run(["docker", "info", "--format", "{{json .}}"], env=self.docker_env))
     self.native = {"x86_64": "amd64", "aarch64": "arm64"}.get(info.get("Architecture"), info.get("Architecture"))
     if self.native not in ARCHITECTURES:
@@ -305,14 +324,16 @@ class Release:
     self.pub_env = dict(self.docker_env, DOCKER_CONFIG=str(config_dir))
     if self.ca:
       self.pub_env["SSL_CERT_FILE"] = self.ca
+    self.log("Logging into registry " + self.registry + " as " + login)
     run(["docker", "login", self.registry, "--username", login, "--password-stdin"],
-        env=self.pub_env, input_text=token + "\n", capture=False)
+        env=self.pub_env, input_text=token + "\n", capture=False, progress=self.waiting)
+    self.log("Registry login passed")
 
   def inspect_registry(self, reference, *, absent=False, raw=False):
     args = ["docker", "buildx", "imagetools", "inspect"]
     args += ["--raw"] if raw else ["--format", "{{json .Manifest}}"]
     try:
-      result = json.loads(run([*args, reference], env=self.pub_env))
+      result = json.loads(run([*args, reference], env=self.pub_env, progress=self.waiting))
     except CommandError as error:
       diagnostic = error.diagnostic.lower()
       if absent and ("manifest unknown" in diagnostic or "no such manifest" in diagnostic
@@ -324,6 +345,7 @@ class Release:
     return result
 
   def ensure_unused_version(self):
+    self.log("Checking container version " + self.image)
     if self.inspect_registry(self.image, absent=True) is not None:
       raise ReleaseError("Container image version already exists.")
 
@@ -356,6 +378,7 @@ class Release:
 
   def build(self):
     self.stage = "build"
+    self.log("Exporting committed source and resolving Compose configuration")
     snapshot = self.temp / "source"
     snapshot.mkdir()
     archive = self.temp / "source.tar"
@@ -376,6 +399,7 @@ class Release:
                    "org.opencontainers.image.version": self.tag}
     for arch in ARCHITECTURES:
       self.stage = "build " + arch
+      self.log("Building linux/" + arch)
       reference = self.image + "-" + arch + "-" + self.temp.name.lower()
       image = {"architecture": arch, "reference": reference}
       self.images.append(image)
@@ -391,15 +415,18 @@ class Release:
       compose = snapshot / ("release-" + arch + ".json")
       compose.write_text(json.dumps(frozen))
       run(["docker", "compose", "--env-file", "/dev/null", "-f", str(compose),
-           "build", "--builder", self.builder, "baikal"], cwd=snapshot, env=self.docker_env, capture=False)
+           "build", "--builder", self.builder, "baikal"], cwd=snapshot, env=self.docker_env,
+          capture=False, progress=self.waiting)
       inspected = self.inspect_local(reference)
       image["engine_id"] = valid_digest(inspected["Id"])
       if inspected.get("Os") != "linux" or inspected.get("Architecture") != arch or any(
           inspected.get("Config", {}).get("Labels", {}).get(key) != value for key, value in self.labels.items()):
         raise ReleaseError("Built image platform or provenance does not match captured source.")
+      self.log("Built and verified linux/" + arch + ": " + image["engine_id"])
     self.stage = "local alias"
     native = next(image for image in self.images if image["architecture"] == self.native)
     run(["docker", "image", "tag", native["engine_id"], self.local_image], env=self.docker_env)
+    self.log("Updated native local image alias " + self.local_image)
 
   def inspect_local(self, reference):
     return json.loads(run(["docker", "image", "inspect", "--format", "{{json .}}", reference], env=self.docker_env))
@@ -407,17 +434,21 @@ class Release:
   def export(self):
     for image in self.images:
       self.stage = "export " + image["architecture"]
+      self.log("Saving and validating linux/" + image["architecture"] + " image archive")
       tar = self.temp / (image["architecture"] + ".tar")
-      run(["docker", "image", "save", "--output", str(tar), image["reference"]], env=self.docker_env, capture=False)
+      run(["docker", "image", "save", "--output", str(tar), image["reference"]],
+          env=self.docker_env, capture=False, progress=self.waiting)
       image["config_digest"] = validate_archive(tar, image["reference"], image["architecture"], self.labels)
       if self.inspect_local(image["reference"])["Id"] != image["engine_id"]:
         raise ReleaseError("Unique staging reference changed during archive export.")
       name = f"baikal-docker-{self.tag}-linux-{image['architecture']}.tar.gz"
       compressed = self.temp / name
+      self.log("Compressing " + name)
       with tar.open("rb") as source, compressed.open("wb") as output:
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as target:
           shutil.copyfileobj(source, target, 1024 * 1024)
       tar.unlink()
+      self.log("Computing and verifying checksum for " + name)
       digest = digest_file(compressed)
       checksum = self.temp / (name + ".sha256")
       checksum.write_text(digest + "  " + name + "\n")
@@ -425,17 +456,20 @@ class Release:
         raise ReleaseError("Compressed archive checksum verification failed.")
       image.update(archive=name, sha256=digest, saved_reference=image["reference"])
       self.assets.extend([compressed, checksum])
+      self.log(f"Archive ready: {name} ({compressed.stat().st_size / (1024 * 1024):.1f} MiB)")
 
   def publish_packages(self):
     repository = self.image.rsplit(":", 1)[0]
     for image in self.images:
       self.stage = "package push " + image["architecture"]
+      self.log("Pushing linux/" + image["architecture"] + " package " + image["reference"])
       self.publication_started = True
       self.progress["attempted_pushes"].append(image["reference"])
       if self.inspect_local(image["reference"])["Id"] != image["engine_id"]:
         raise ReleaseError("Unique staging reference changed before package push.")
-      run(["docker", "push", image["reference"]], env=self.pub_env, capture=False)
+      run(["docker", "push", image["reference"]], env=self.pub_env, capture=False, progress=self.waiting)
       self.progress["pushed"].append(image["reference"])
+      self.log("Package push completed; verifying runnable manifest and configuration")
       descriptor = self.inspect_registry(image["reference"])
       raw = self.inspect_registry(image["reference"], raw=True)
       if "manifests" in raw:
@@ -453,7 +487,9 @@ class Release:
       if raw.get("config", {}).get("digest") != image["config_digest"]:
         raise ReleaseError("Pushed image configuration digest does not match its saved archive.")
       image["manifest_digest"] = digest
+      self.log("Verified linux/" + image["architecture"] + " manifest " + digest)
     self.stage = "package index publication"
+    self.log("Creating and publishing AMD64/ARM64 index " + self.image)
     self.ensure_unused_version()
     children = [repository + "@" + image["manifest_digest"] for image in self.images]
     run(["docker", "manifest", "create", self.image, *children], env=self.pub_env, capture=False)
@@ -461,10 +497,13 @@ class Release:
       run(["docker", "manifest", "annotate", self.image, child, "--os", "linux", "--arch", image["architecture"]],
           env=self.pub_env, capture=False)
     self.progress["index_attempted"] = True
-    self.index_digest = valid_digest(run(["docker", "manifest", "push", "--purge", self.image], env=self.pub_env))
+    self.index_digest = valid_digest(run(["docker", "manifest", "push", "--purge", self.image],
+                                        env=self.pub_env, progress=self.waiting))
     self.progress["index_digest"] = self.index_digest
     self.verify_index()
+    self.log("Published and verified index " + self.index_digest)
     self.stage = "package association"
+    self.log("Verifying repository package association")
     self.check_package_association(required=True)
     self.progress["associated"] = True
 
@@ -480,16 +519,20 @@ class Release:
 
   def publish(self):
     self.stage = "tag destination recheck"
+    self.log("Rechecking Git publication destination")
     self.check_git_rewrites(destination(self.push_url))
     self.stage = "tag creation"
+    self.log("Creating annotated Git tag " + self.tag)
     run(["git", "tag", "-a", self.tag, self.commit, "-m", "Release " + self.tag])
     self.progress["local_tag"] = True
     self.stage = "tag push"
+    self.log("Pushing Git tag " + self.tag)
     self.progress["tag_push_attempted"] = True
     run(["git", "push", "--no-follow-tags", "--no-force", self.push_url,
-         "refs/tags/" + self.tag + ":refs/tags/" + self.tag], capture=False)
+         "refs/tags/" + self.tag + ":refs/tags/" + self.tag], capture=False, progress=self.waiting)
     self.progress["remote_tag"] = True
     self.stage = "release creation"
+    self.log("Creating Forgejo release " + self.tag)
     self.progress["release_attempted"] = True
     body = f"Commit: {self.commit}\nImage: {self.image}\nIndex digest: {self.index_digest}\nPlatforms: linux/amd64, linux/arm64\n"
     body += "\n" + json.dumps(self.images, indent=2)
@@ -505,6 +548,7 @@ class Release:
     attachments = []
     for asset in self.assets:
       self.stage = "asset upload " + asset.name
+      self.log(f"Uploading {asset.name} ({asset.stat().st_size / (1024 * 1024):.1f} MiB)")
       self.progress["upload_attempted"] = asset.name
       attachment = self.api("POST", f"/releases/{self.release_id}/assets?name=" + quote(asset.name, safe=""),
                             {"201"}, upload=asset)
@@ -514,7 +558,9 @@ class Release:
       https_url(attachment.get("browser_download_url", ""))
       attachments.append(attachment)
       self.progress["uploaded"].append(asset.name)
+      self.log("Uploaded " + asset.name)
     self.stage = "published assets verification"
+    self.log("Listing and downloading published assets for verification")
     listed = self.api("GET", f"/releases/{self.release_id}/assets", {"200"}, shape="array")
     verification = self.temp / "downloads"
     verification.mkdir()
@@ -523,13 +569,16 @@ class Release:
       if len(matches) != 1 or any(matches[0].get(key) != attachment[key] for key in ("id", "size")):
         raise ReleaseError("Published release assets are missing or have unexpected metadata.")
       downloaded = verification / asset.name
+      self.log("Downloading and checking " + asset.name)
       self.api("GET", attachment["browser_download_url"], {"200"}, download=downloaded)
       if downloaded.stat().st_size != asset.stat().st_size or digest_file(downloaded) != digest_file(asset):
         raise ReleaseError("Downloaded release asset checksum does not match the local original.")
     for image in self.images:
+      self.log("Validating downloaded linux/" + image["architecture"] + " archive")
       if validate_archive(verification / image["archive"], image["reference"], image["architecture"], self.labels) != image["config_digest"]:
         raise ReleaseError("Downloaded archive configuration digest differs from its build.")
     self.stage = "published release verification"
+    self.log("Checking final Git commit, package index, and repository association")
     remote_tag = self.api("GET", "/tags/" + quote(self.tag, safe=""), {"200"})
     if remote_tag.get("commit", {}).get("sha") != self.commit:
       raise ReleaseError("Published tag does not resolve to the built commit.")
@@ -537,6 +586,7 @@ class Release:
     if not self.check_package_association():
       raise ReleaseError("Published package is no longer associated with the connected repository.")
     self.stage = "complete"
+    self.log("Release completed successfully")
     print(f"Image: {self.image}\nIndex digest: {self.index_digest}\nPlatforms: linux/amd64, linux/arm64\nCommit: {self.commit}\nTag: {self.tag}\nRelease: {self.release_url}")
     for attachment in attachments:
       print("Asset: " + attachment["browser_download_url"])
@@ -561,6 +611,8 @@ class Release:
     print("See docs/release.md recovery.", file=sys.stderr)
 
   def cleanup(self):
+    if self.images:
+      self.log("Cleaning up temporary local image references")
     for image in self.images:
       try:
         run(["docker", "image", "rm", image["reference"]], env=self.docker_env, capture=False)

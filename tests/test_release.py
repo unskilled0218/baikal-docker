@@ -11,6 +11,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -545,6 +546,20 @@ class ReleaseTests(unittest.TestCase):
     login = next(record for record in self.records if record['event'] == 'login')
     self.assertEqual(login['args'][login['args'].index('--username') + 1], 'fixture-user')
 
+  def test_progress_logs_show_stages_and_http_status_without_secrets(self):
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    for message in ('Checking release prerequisites', 'Preflight passed', 'Building linux/amd64',
+                    'Building linux/arm64', 'Archive ready:', 'Pushing linux/amd64 package',
+                    'Published and verified index', 'Creating Forgejo release', 'Uploading ',
+                    'Downloading and checking', 'Release completed successfully', 'Cleaning up'):
+      self.assertIn(message, result.stderr)
+    self.assertIn('[release +', result.stderr)
+    self.assertIn('HTTP 200', result.stderr)
+    self.assertIn('HTTP 201', result.stderr)
+    self.assertNotIn('Authorization:', result.stderr)
+    self.assertNotIn('Content-Type:', result.stderr)
+
   def test_missing_git_username_stops_before_registry_login(self):
     command('git', 'config', '--unset', 'user.name', cwd=self.repo)
     result = self.release()
@@ -884,6 +899,14 @@ class ArchiveContractTests(unittest.TestCase):
         item = tarfile.TarInfo(name); item.size = len(data); archive.addfile(item, io.BytesIO(data))
     with self.assertRaisesRegex(ReleaseError, 'rootfs digest'):
       validate_archive(self.tar, self.reference, 'amd64', self.release.labels)
+
+  def test_wait_progress_preserves_stdin_and_command_output(self):
+    from scripts.release_support import run
+    ticks = []
+    output = run([sys.executable, '-c', 'import sys,time; value=sys.stdin.read(); time.sleep(0.15); sys.stdout.write(value)'],
+                 cwd=self.base, input_text='fixture input', progress=lambda: ticks.append(True), progress_interval=0.03)
+    self.assertTrue(ticks)
+    self.assertEqual(output, 'fixture input')
 
 
 class RegistryTLSTests(unittest.TestCase):

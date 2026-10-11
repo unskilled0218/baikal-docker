@@ -74,3 +74,9 @@ Verification: the new token-scope test passed; both existing authentication test
 Replaced the profile API lookup with `git config --get user.name`, as requested. The current project's value is `dev`. Preflight rejects a missing value or display name that is not a valid Forgejo username, and the configured username must identify the token's account. Removed the user-profile scope hint and documented that `read:user` is no longer required. Repository and package permissions remain required; repository-specific tokens cannot publish Packages.
 
 Verification: all three username-focused integration tests passed, including full publication orchestration with the profile endpoint configured to return HTTP 403, and missing/invalid usernames stopping before registry login. `git diff --check` passed. This supersedes the profile-permission requirement described in the preceding follow-up.
+
+## Follow-up: Show release progress
+
+Added immediate, elapsed-time progress logs on stderr for prerequisites, Git/source checks, Docker and registry login, HTTP request paths/statuses, both platform builds/exports, compression/checksums, package pushes/index publication, Git/release creation, asset uploads/downloads, final verification, and cleanup. Long-running subprocesses report the current stage every 15 seconds. Tokens, authentication headers, request/response bodies, and raw child output are not streamed into logs; messages use the existing redaction helper. Final release details remain on stdout.
+
+Updated subprocess waiting to preserve stdin across progress timeouts and kill/wait for the child before interruption cleanup. Verification: both progress tests and the interruption test passed, then the full `python3 -m unittest discover -s tests` suite passed with 82 tests. `bash -n scripts/release.sh` and `git diff --check` passed.

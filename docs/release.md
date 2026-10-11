@@ -65,6 +65,8 @@ export FORGEJO_TOKEN="$(<"$HOME/.config/forgejo/forgejo-token")"
 unset FORGEJO_TOKEN
 ```
 
+Progress logs appear immediately on stderr with elapsed time. They identify preflight checks, HTTP request paths/statuses, each platform build/export, package pushes, and asset uploads/downloads. Long-running commands report their current stage every 15 seconds. The final release summary stays on stdout; tokens, authentication headers, and raw server response bodies are not logged.
+
 Forgejo identity comes from the effective `origin` push URL. Here, `ssh://git@git.lan/dev/baikal-docker.git` selects `https://git.lan`, repository `dev/baikal-docker`, and registry image `git.lan/dev/baikal-docker:v0.2.0`. SSH remotes use HTTPS port 443 independently of their SSH port; HTTPS remotes retain their port and API base path. Registry references use only the HTTPS authority, not its URL base path. Local filesystem remotes, multiple push destinations, clone URL mismatches, and second-pass Git rewrites to another destination are rejected.
 
 The command performs these stages:

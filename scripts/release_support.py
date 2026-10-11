@@ -45,12 +45,25 @@ class CommandError(ReleaseError):
                      (" " + diagnostic if diagnostic else ""))
 
 
-def run(args, *, cwd, env=None, input_text=None, capture=True):
+def run(args, *, cwd, env=None, input_text=None, capture=True, progress=None, progress_interval=15):
   # Build logs go to disk, not unbounded PIPE buffers. Only a bounded tail survives errors.
   with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-    result = subprocess.run(args, cwd=cwd, env=env,
-                            input=input_text.encode() if input_text is not None else None,
-                            stdout=output, stderr=errors)
+    with subprocess.Popen(args, cwd=cwd, env=env,
+                          stdin=subprocess.PIPE if input_text is not None else None,
+                          stdout=output, stderr=errors) as result:
+      data = input_text.encode() if input_text is not None else None
+      try:
+        while True:
+          try:
+            result.communicate(input=data, timeout=progress_interval if progress else None)
+            break
+          except subprocess.TimeoutExpired:
+            data = None
+            progress()
+      except BaseException:
+        result.kill()
+        result.wait()
+        raise
     if result.returncode:
       errors.seek(max(0, errors.tell() - 8192))
       raise CommandError(args, result.returncode, errors.read().decode("utf-8", "replace"))
