@@ -5,3 +5,6 @@
 /baikal-backup*.tar.gz
 __pycache__/
 /dist/
+/.template-operation.lock
+/.release-template/
+/.template-transaction/

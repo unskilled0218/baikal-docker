@@ -1,6 +1,10 @@
 # Baïkal with Docker Compose
 
-Runs [Baïkal](https://sabre.io/baikal/) **0.12.1** with Apache, PHP 8.4, and SQLite using the AMD64/ARM64 image published in Forgejo Packages at `git.lan`.
+- [Baïkal with Docker Compose](#baïkal-with-docker-compose)
+  - [Quick start](#quick-start)
+  - [Documentation](#documentation)
+
+Runs [Baïkal](https://sabre.io/baikal/) **0.12.1** with Apache, PHP 8.4, and SQLite. Version 0.3.0 changes maintainer tooling; see [release notes](docs/releases/0.3.0.md). The default deployment still selects the existing AMD64/ARM64 `v0.2.0` image at `git.lan`; it is not silently upgraded.
 
 ## Quick start
 
@@ -23,4 +27,4 @@ Use **http://<docker-host-ip>:8080/dav.php/** for CalDAV/CardDAV clients with th
 ## Documentation
 
 - [Operations](docs/operations.md): network configuration, storage, backups, updates, and logs.
-- [Build and release](docs/release.md): AMD64/ARM64 packages, downloadable images/checksums, CA trust, and recovery.
+- [Build and release](docs/release.md): AMD64/ARM64 image publication, explicit digest upgrades, credentials, and recovery.

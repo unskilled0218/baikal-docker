@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "gitea": "https://git.lan",
+  "repository": "dev/baikal-docker",
+  "image": "git.lan/dev/baikal-docker",
+  "username": "dev",
+  "token_file": "~/.config/git/token",
+  "notes": "docs/releases/0.3.0.md",
+  "platforms": ["linux/amd64", "linux/arm64"]
+}

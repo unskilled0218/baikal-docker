@@ -4,9 +4,6 @@ services:
     pull_policy: always
     build:
       context: .
-      args:
-        BAIKAL_VERSION: "0.12.1"
-        BAIKAL_SHA256: "0449abb72b151d39d9c08c63cb83a05d9e9adb065b1165ef6786b0b6a13d203c"
     restart: unless-stopped
     ports:
       - "0.0.0.0:8080:80"
