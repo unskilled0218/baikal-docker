@@ -27,4 +27,4 @@ Use **http://<docker-host-ip>:8080/dav.php/** for CalDAV/CardDAV clients with th
 ## Documentation
 
 - [Operations](docs/operations.md): network configuration, storage, backups, updates, and logs.
-- [Build and release](docs/release.md): AMD64/ARM64 image publication, explicit digest upgrades, credentials, and recovery.
+- [Build and release](docs/release.md): AMD64/ARM64 image publication, package association, explicit digest upgrades, credentials, and recovery.

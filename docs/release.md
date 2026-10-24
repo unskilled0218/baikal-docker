@@ -31,5 +31,6 @@ The index selects the host architecture automatically; add `--platform linux/arm
 
 - [Configuration](release-configuration.md): settings, token migration, native plugin discovery, tools, and supported transport boundaries.
 - [Publication and recovery](release-publication.md): sequence, retry states, upstream pin, limitations, and local changes.
+- [Package association](package-association.md): separately authorized, one-time linking of an existing package to the repository without rebuilding or republishing.
 - [Verification](verification.md): checks, safeguard migration map, and evidence boundaries.
 - [Legacy archives](legacy-releases.md): load instructions for existing historical attachments only.
