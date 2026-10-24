@@ -25,6 +25,9 @@ scan() {
   data settings "$root" "$work/current.json" || stop 'Cannot read current settings'
   cmp -s "$work/settings.json" "$work/current.json" || stop 'Captured configuration/scripts changed'
   data inventory "$root" "$work" "$work/inventory.json" || stop 'Cannot verify complete inventory'
+  if [[ -n "${package_mode:-}" ]]; then
+    data package-check "$work" "$package_mode" || stop 'Cannot verify package association'
+  fi
 }
 tag_state() {
   remote_oid=$(field "$work/inventory.json" object) || stop 'Cannot read observed tag object'
@@ -52,6 +55,8 @@ fresh_guard() {
   alias_guard
 }
 success() {
+  data package-check "$work" linked || stop 'Final package association differs'
   printf 'Publication verified: %s\nImage: %s@%s\nLatest: %s:latest\nRelease: %s/%s/releases/tag/%s\n' \
     "$tag" "$image" "$prepared" "$image" "$origin" "$repository" "$tag"
+  printf 'Package repository verified: %s (%s/%s/packages)\n' "$repository" "$origin" "$repository"
 }

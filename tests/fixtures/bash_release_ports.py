@@ -40,6 +40,27 @@ def store(value):
   return digest
 
 
+def package_version(name, reference):
+  versions = state.setdefault("package_versions", {})
+  if name not in versions:
+    state["next_package_id"] = state.get("next_package_id", 40) + 1
+    versions[name] = {"id": state["next_package_id"], "version": name,
+                      "created_at": "2026-10-24T00:00:00Z", "name": "application", "type": "container",
+                      "owner": {"id": 7, "login": "fixtures"}}
+  item = versions[name]
+  raw = state["objects"][reference].encode()
+  item["files"] = [{"id": item["id"] * 10, "name": "manifest.json", "size": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest()}]
+
+
+def package_fault(stage):
+  if state.get("package_fault_stage") == stage:
+    state["package_repository"] = {"id": 99, "full_name": "fixtures/foreign"}
+    state.pop("package_fault_stage")
+    event("package-foreign:" + stage)
+    save()
+
+
 def inject_input(stage):
   fault = state.get("inject_input")
   if fault and fault["stage"] == stage:
@@ -206,6 +227,10 @@ if tool == "docker":
     oid = store(index)
     state["aliases"][arguments[arguments.index("--tag") + 1].rsplit(":", 1)[1]] = oid
     state["prepared"] = oid
+    for member in members:
+      package_version(member["digest"], member["digest"])
+    package_version(arguments[arguments.index("--tag") + 1].rsplit(":", 1)[1], oid)
+    package_fault("build")
     if state.get("change_latest_build"):
       state["aliases"]["latest"] = store({"foreign": True})
     Path(arguments[arguments.index("--metadata-file") + 1]).write_text(json.dumps({
@@ -220,6 +245,8 @@ if tool == "docker":
       sys.exit(1)
     event("promote")
     state["aliases"]["latest"] = arguments[-1].split("@", 1)[1]
+    package_version("latest", state["aliases"]["latest"])
+    package_fault("promote")
     if state.get("oversize_after_promotion"):
       state["oversized"] = True
     save()
@@ -240,7 +267,41 @@ method = arguments[arguments.index("--request") + 1]
 route = unquote(url.path)
 status, headers, body = 200, {}, None
 event("http:" + method + ":" + route)
-if route.endswith("/releases") and method == "POST":
+if route == "/api/v1/repos/fixtures/application":
+  body = {"id": state.get("repository_id", 12), "full_name": "fixtures/application", "has_packages": True,
+          "owner": {"id": 7, "login": "fixtures"}}
+elif route == "/api/v1/packages/fixtures":
+  page = int(parse_qs(url.query)["page"][0])
+  body = [{k: v for k, v in value.items() if k != "files"} | {"repository": state.get("package_repository")}
+          for value in state.get("package_versions", {}).values()] if page == 1 else []
+elif route == "/api/v1/packages/fixtures/container/application/-/link/application":
+  assert method == "POST" and "--data-binary" not in arguments
+  event("package-link")
+  if state.get("deny_package_link"):
+    status, body = 403, {}
+  else:
+    assert state.get("package_versions") and state.get("package_repository") is None
+    state["package_repository"] = {"id": 12, "full_name": "fixtures/application"}
+    if state.get("package_content_drift"):
+      next(iter(state["package_versions"].values()))["files"][0]["size"] += 1
+    save()
+    if state.get("lose_package_link"):
+      sys.exit(7)
+    status, body = 201, b""
+  inject_input("link")
+elif route.startswith("/api/v1/packages/fixtures/container/application/"):
+  version = route.removeprefix("/api/v1/packages/fixtures/container/application/")
+  files = version.endswith("/files")
+  if files:
+    version = version[:-6]
+  value = state.get("package_versions", {}).get(version)
+  if value is None:
+    status, body = 404, {}
+  elif files:
+    body = value["files"]
+  else:
+    body = {k: v for k, v in value.items() if k != "files"} | {"repository": state.get("package_repository")}
+elif route.endswith("/releases") and method == "POST":
   event("release-post")
   if state.get("fail_release"):
     sys.exit(7)
@@ -303,7 +364,7 @@ else:
   raise AssertionError("Unexpected fixture HTTP route")
 if state.get("status"):
   status = state["status"]
-data = encode(body)
+data = body if isinstance(body, bytes) else encode(body)
 if route.startswith("/v2/"):
   if fault == "overflow":
     data = b" " * 4194305

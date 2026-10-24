@@ -52,6 +52,11 @@ class ReleaseHTTPSTests(unittest.TestCase):
           self.send_header("Location", "/must-not-follow")
         self.end_headers()
         self.wfile.write(b"{}")
+
+      def do_POST(self):
+        requests.append(self.path)
+        self.send_response(201)
+        self.end_headers()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(self.base / (certificate + ".pem"), self.base / (certificate + ".key"))
@@ -69,6 +74,12 @@ class ReleaseHTTPSTests(unittest.TestCase):
     os.environ["CURL_CA_BUNDLE"] = str(self.base / "ca.pem")
     status, _, body = self.data.http(self.work, "GET", self.server())
     self.assertEqual((status, body), (200, b"{}"))
+    self.assertEqual(self.requests, ["/fixture"])
+
+  def test_bodyless_post_returns_empty_201_using_real_curl(self):
+    os.environ["CURL_CA_BUNDLE"] = str(self.base / "ca.pem")
+    status, _, body = self.data.http(self.work, "POST", self.server())
+    self.assertEqual((status, body), (201, b""))
     self.assertEqual(self.requests, ["/fixture"])
 
   def test_untrusted_certificate_is_not_overridden_by_hostile_curlrc(self):

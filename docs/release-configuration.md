@@ -10,7 +10,7 @@
 
 `scripts/release.json` is strict schema-1 JSON, never shell code. Its exact fields are `schema`, credential-free HTTPS `gitea`, `repository` (`owner/name`), `image` (`host/owner/name`), `username`, `token_file`, relative regular-file `notes`, and `platforms` (`["linux/amd64", "linux/arm64"]`). Host and owner must agree; duplicate/unknown fields, unsafe paths, symlinks in active inputs, and inconsistent scopes are refused.
 
-The configured target is `https://git.lan`, repository `dev/baikal-docker`, image `git.lan/dev/baikal-docker`, login `dev`, and token path `~/.config/git/token`. Confirm the login is the intended account before publication. It is independent of Git's author display name. Root `VERSION` supplies plain `MAJOR.MINOR.PATCH`; committed notes start with `# Release v<version>` and supply the entire public release body. Baïkal's separate upstream version/checksum live in the Dockerfile, not Compose.
+The configured target is `https://git.lan`, repository `dev/baikal-docker`, image `git.lan/dev/baikal-docker`, login `dev`, and token path `~/.config/git/token`. Confirm the login is the intended account before publication. It is independent of Git's author display name. Package association derives its owner/repository from `repository` and its package name from `image`; the two basenames may differ. The target repository's ID/owner and enabled Packages capability are captured and rechecked; no historical repository ID is hardcoded. Root `VERSION` supplies plain `MAJOR.MINOR.PATCH`; committed notes start with `# Release v<version>` and supply the entire public release body. Baïkal's separate upstream version/checksum live in the Dockerfile, not Compose.
 
 ```sh
 ./scripts/release.sh --help
@@ -31,7 +31,7 @@ This protects trusted operators from index-state mistakes, not a malicious launc
 
 ## Credentials
 
-Provision a user-owned, non-symlink regular token file outside the project with mode 0600 or 0400. It needs repository/release and package read/write permission. Git push authentication and SSH host trust are separate. Never commit tokens or put them in shell arguments, inline environment values, `.env`, or shell history.
+Provision a user-owned, non-symlink regular token file outside the project with mode 0600 or 0400. It needs repository/release and package read/write permission, including repository/package reads and linking an unassociated package to the target repository. The authenticated account is not assumed to be the configured package owner. Missing access stops publication without provisioning credentials or broadening scopes. Git push authentication and SSH host trust are separate. Never commit tokens or put them in shell arguments, inline environment values, `.env`, or shell history.
 
 `GIT_TOKEN` optionally overrides the token file path, not its contents. `GIT_USERNAME` optionally overrides the configured account. The development Compose file mounts the new token path read-only and refuses to create a missing host file. `FORGEJO_TOKEN` and `FORGEJO_CA_CERT` are no longer supported release interfaces.
 

@@ -7,14 +7,14 @@
 
 ## Maintainer workflow
 
-Version 0.3.1 strengthens the Bash release workflow with committed-input identity and Docker adapter verification. Read [configuration and trust](release-configuration.md) and [publication/recovery](release-publication.md) before running it. Update root `VERSION`, the settings' notes path, and committed versioned notes together. Run checks and push a clean `main` separately.
+Version 0.4.0 adds default [package association](package-association.md) to the Bash release workflow while retaining committed-input identity and Docker adapter verification. Read [configuration and trust](release-configuration.md) and [publication/recovery](release-publication.md) before running it. Update root `VERSION`, the settings' notes path, and committed versioned notes together. Run checks and push a clean `main` separately.
 
 ```sh
 ./scripts/release.sh --validate
 ./scripts/release.sh
 ```
 
-The second command publishes real Git/image/release changes. It builds one AMD64/ARM64 image from committed source, records immutable identity in an annotated version tag, promotes that digest to `latest`, and creates a notes-only release. It does not publish archives, create versioned registry aliases, deploy Baïkal, or repair ambiguous partial states.
+The second command publishes real Git/image/release changes. It builds one AMD64/ARM64 image from committed source, ensures its configured repository association before Git tag publication, records immutable identity in an annotated version tag, promotes that digest to `latest`, and creates a notes-only release. An already-correct association is unchanged; a foreign association stops publication. It does not publish archives, create versioned registry aliases, deploy Baïkal, or repair ambiguous partial states.
 
 ## Pull a package
 
@@ -31,6 +31,6 @@ The index selects the host architecture automatically; add `--platform linux/arm
 
 - [Configuration](release-configuration.md): settings, token migration, native plugin discovery, tools, and supported transport boundaries.
 - [Publication and recovery](release-publication.md): sequence, retry states, upstream pin, limitations, and local changes.
-- [Package association](package-association.md): separately authorized, one-time linking of an existing package to the repository without rebuilding or republishing.
+- [Package association](package-association.md): default linking, no-write verification, foreign-association refusal, and uncertain outcomes.
 - [Verification](verification.md): checks, safeguard migration map, and evidence boundaries.
 - [Legacy archives](legacy-releases.md): load instructions for existing historical attachments only.

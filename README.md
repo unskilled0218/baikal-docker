@@ -4,7 +4,7 @@
   - [Quick start](#quick-start)
   - [Documentation](#documentation)
 
-Runs [Baïkal](https://sabre.io/baikal/) **0.12.1** with Apache, PHP 8.4, and SQLite. Version 0.3.1 strengthens release-source checks and Docker adapter verification; see [release notes](docs/releases/0.3.1.md). The default deployment still selects the existing AMD64/ARM64 `v0.2.0` image at `git.lan`; it is not silently upgraded.
+Runs [Baïkal](https://sabre.io/baikal/) **0.12.1** with Apache, PHP 8.4, and SQLite. Version 0.4.0 links published packages to their configured repository by default; see [release notes](docs/releases/0.4.0.md). The default deployment still selects the existing AMD64/ARM64 `v0.2.0` image at `git.lan`; it is not silently upgraded.
 
 ## Quick start
 

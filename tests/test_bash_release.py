@@ -152,7 +152,7 @@ class BashPublicationTests(unittest.TestCase):
     return result
 
   def assert_no_writes(self):
-    self.assertFalse(set(self.events()) & {"build", "tag-push", "promote", "release-post"}, self.events())
+    self.assertFalse(set(self.events()) & {"build", "tag-push", "promote", "release-post", "package-link"}, self.events())
 
   def predecessor(self):
     data = helper_module()
@@ -625,6 +625,10 @@ class BashPublicationTests(unittest.TestCase):
     self.assertIn("Publication verified: v1.0.0", result.stdout)
     for action in ("build", "tag-push", "promote", "release-post"):
       self.assertEqual(self.events().count(action), 1, action)
+    self.assertEqual(self.events().count("package-link"), 1)
+    self.assertLess(self.events().index("build"), self.events().index("package-link"))
+    self.assertLess(self.events().index("package-link"), self.events().index("tag-push"))
+    self.assertEqual(self.state()["package_repository"], {"id": 12, "full_name": "fixtures/application"})
     state = self.state()
     self.assertEqual(state["releases"][0]["body"], "# Release v1.0.0\n\nProject changes.\n")
     oid = self.git("ls-remote", "--tags", "origin", "refs/tags/v1.0.0").split()[0]
@@ -672,6 +676,97 @@ class BashPublicationTests(unittest.TestCase):
     result = self.release()
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(self.events().count("build"), 1)
+    self.assertEqual(self.events().count("package-link"), 1)
+
+  def seed_package(self):
+    files = [{"id": 11, "name": "manifest.json", "size": 10, "sha256": "1" * 64}]
+    value = {"id": 1, "version": "existing", "created_at": "2026-10-01T00:00:00Z", "name": "application",
+             "type": "container", "owner": {"id": 7, "login": "fixtures"}, "files": files}
+    self.change(package_versions={"existing": value})
+    return value
+
+  def test_existing_unassociated_package_links_without_changing_old_version(self):
+    before = self.seed_package()
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.state()["package_versions"]["existing"], before)
+    self.assertEqual(self.events().count("package-link"), 1)
+
+  def test_already_correct_package_never_posts_link(self):
+    self.seed_package()
+    self.change(package_repository={"id": 12, "full_name": "fixtures/application"})
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn("package-link", self.events())
+
+  def test_foreign_package_blocks_before_login_or_publication(self):
+    self.seed_package()
+    self.change(package_repository={"id": 99, "full_name": "fixtures/foreign"})
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Foreign package association", result.stderr)
+    self.assert_no_writes()
+    self.assertNotIn("login", self.events())
+
+  def test_denied_link_leaves_staging_but_no_tag_promotion_or_release(self):
+    self.change(deny_package_link=True)
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertEqual(self.events().count("build"), 1)
+    self.assertEqual(self.events().count("package-link"), 1)
+    self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post"})
+    self.assertIsNone(self.state().get("package_repository"))
+
+  def test_lost_accepted_package_link_response_reconciles_once(self):
+    self.change(lose_package_link=True)
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    for action in ("build", "package-link", "tag-push", "promote", "release-post"):
+      self.assertEqual(self.events().count(action), 1, action)
+
+  def test_completed_unassociated_package_receives_only_metadata_link(self):
+    self.assertEqual(self.release().returncode, 0)
+    versions = self.state()["package_versions"]
+    self.change(package_repository=None)
+    (self.base / "events").write_text("")
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.events().count("package-link"), 1)
+    self.assertFalse(set(self.events()) & {"login", "build", "tag-push", "promote", "release-post"})
+    self.assertFalse(any(event.startswith("registry:rt-") for event in self.events()))
+    self.assertEqual(self.state()["package_versions"], versions)
+
+  def test_late_foreign_package_blocks_next_publication_mutation(self):
+    self.change(package_fault_stage="build")
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Foreign package association", result.stderr)
+    self.assertFalse(set(self.events()) & {"package-link", "tag-push", "promote", "release-post"})
+
+  def test_foreign_package_after_promotion_blocks_release_post(self):
+    self.change(package_fault_stage="promote")
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Foreign package association", result.stderr)
+    self.assertIn("promote", self.events())
+    self.assertNotIn("release-post", self.events())
+
+  def test_link_content_drift_blocks_tag_without_undoing_link(self):
+    self.change(package_content_drift=True)
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Package link/content not confirmed", result.stderr)
+    self.assertEqual(self.events().count("package-link"), 1)
+    self.assertIsNotNone(self.state()["package_repository"])
+    self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post"})
+
+  def test_hidden_source_change_after_link_blocks_tag(self):
+    self.change(inject_input={"stage": "link"})
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("input-change:link", self.events())
+    self.assertIn("package-link", self.events())
+    self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post"})
 
   def test_preflight_refusals_do_not_write(self):
     for flag in ("wrong_remote", "multiple_remotes", "wrong_main", "unsupported", "null_inventory", "malformed", "oversized", "realm_foreign"):
@@ -824,7 +919,7 @@ class BashPublicationTests(unittest.TestCase):
                              ({"latest": "sha256:" + "a" * 64}, original["objects"]),
                              (original["aliases"], {})):
       with self.subTest(aliases=aliases):
-        self.change(aliases=aliases, objects=objects)
+        self.change(aliases=aliases, objects=objects, package_repository=None)
         (self.base / "events").write_text("")
         self.assertNotEqual(self.release().returncode, 0)
         self.assert_no_writes()

@@ -630,6 +630,156 @@ def inventory(root, work, config):
   return {"release": release, "object": advertised.get(ref), "commit": advertised.get(ref + "^{}")}
 
 
+class PackageInspection:
+  """One bounded, same-origin package evidence pass; no remote mutation here."""
+
+  def __init__(self, work, config):
+    self.work, self.config = work, config
+    self.owner, self.repo = config["repository"].split("/")
+    self.name = config["image"].split("/")[-1]
+    origin = urlsplit(config["gitea"])
+    require(origin.scheme == "https" and config["image"].startswith(origin.netloc + "/" + self.owner + "/") and
+            re.fullmatch(r"[a-z0-9][a-z0-9._-]*", self.name), "Invalid package target")
+    self.base = "/api/v1/packages/" + quote(self.owner, safe="")
+    self.route = self.base + "/container/" + quote(self.name, safe="")
+    self.started, self.size, self.items = time.monotonic(), 0, 0
+
+  def get(self, route):
+    require(route.startswith("/api/v1/") and not route.startswith("//"), "Invalid package API route")
+    remaining = 600 - (time.monotonic() - self.started)
+    require(remaining > 0, "Package inventory timed out")
+    status, _, raw = http(self.work, "GET", self.config["gitea"] + route, seconds=min(READ_SECONDS, remaining))
+    self.size += len(raw)
+    require(len(raw) <= API_LIMIT and self.size <= INVENTORY_LIMIT and
+            time.monotonic() - self.started < 600, "Package inventory byte/time budget exceeded")
+    require(status == 200, "Package evidence unavailable")
+    return decode(raw)
+
+  def rows(self, values):
+    require(isinstance(values, list), "Expected package array")
+    self.items += len(values)
+    require(self.items <= ITEM_LIMIT, "Package inventory item limit exceeded")
+
+  def target(self):
+    value = self.get("/api/v1/repos/" + quote(self.owner, safe="") + "/" + quote(self.repo, safe=""))
+    require(isinstance(value, dict) and type(value.get("id")) is int and value["id"] > 0 and
+            value.get("full_name") == self.config["repository"] and value.get("has_packages") is True,
+            "Repository package target differs")
+    owner = value.get("owner")
+    require(isinstance(owner, dict) and owner.get("login") == self.owner and
+            type(owner.get("id")) is int and owner["id"] > 0, "Repository owner differs")
+    return {"id": value["id"], "full_name": value["full_name"], "owner_id": owner["id"], "owner": owner["login"]}
+
+  def version(self, value, target):
+    require(isinstance(value, dict) and type(value.get("id")) is int and value["id"] > 0 and
+            isinstance(value.get("version"), str) and value["version"] and value["version"] not in (".", "..") and
+            not re.search(r"[\x00-\x1f\x7f]", value["version"]) and
+            isinstance(value.get("created_at"), str) and value["created_at"], "Invalid package version identity")
+    require(value.get("name") == self.name and value.get("type") == "container" and
+            isinstance(value.get("owner"), dict) and value["owner"].get("login") == self.owner and
+            type(value["owner"].get("id")) is int and value["owner"]["id"] == target["owner_id"], "Package owner/scope differs")
+    require("repository" in value, "Missing package association")
+    repo = value["repository"]
+    require(repo is None or (isinstance(repo, dict) and type(repo.get("id")) is int and
+            repo["id"] == target["id"] and repo.get("full_name") == target["full_name"]), "Foreign package association")
+    return {key: value[key] for key in ("id", "version", "created_at", "name", "type")} | {
+      "owner_id": target["owner_id"], "repository": None if repo is None else target["id"]}
+
+  def files(self, route):
+    values = self.get(route + "/files")
+    self.rows(values)
+    require(values, "Package file evidence missing")
+    result, identities, names = [], set(), set()
+    for value in values:
+      require(isinstance(value, dict) and type(value.get("id")) is int and value["id"] > 0 and
+              value["id"] not in identities and isinstance(value.get("name"), str) and value["name"] and value["name"] not in names and
+              type(value.get("size")) is int and value["size"] >= 0 and
+              isinstance(value.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", value["sha256"]),
+              "Invalid/duplicate package file evidence")
+      identities.add(value["id"])
+      names.add(value["name"])
+      result.append({key: value[key] for key in ("id", "name", "size", "sha256")})
+    return sorted(result, key=lambda item: item["id"])
+
+  def inspect(self, expected=None, content=False):
+    target = self.target()
+    require(expected is None or target == expected, "Repository package identity changed")
+    versions, ids, names, fingerprints, states = [], set(), set(), set(), set()
+    for page in range(1, PAGE_LIMIT + 1):
+      values = self.get(self.base + "?" + urlencode({"type": "container", "q": self.name, "limit": 100, "page": page}))
+      self.rows(values)
+      require(len(values) <= 100, "Package page exceeds limit")
+      if not values:
+        break
+      fingerprint = sha(canonical(values))
+      require(fingerprint not in fingerprints, "Package pagination did not advance")
+      fingerprints.add(fingerprint)
+      for value in values:
+        require(isinstance(value, dict) and isinstance(value.get("name"), str) and
+                value.get("type") == "container" and isinstance(value.get("owner"), dict) and
+                value["owner"].get("login") == self.owner and value["owner"].get("id") == target["owner_id"],
+                "Malformed package candidate")
+        if value["name"] != self.name:
+          continue
+        item = self.version(value, target)
+        require(item["id"] not in ids and item["version"] not in names, "Duplicate package version")
+        ids.add(item["id"])
+        names.add(item["version"])
+        states.add("unassociated" if item["repository"] is None else "linked")
+        if content:
+          route = self.route + "/" + quote(item["version"], safe="")
+          detail = self.get(route)
+          self.items += 1
+          require(self.items <= ITEM_LIMIT, "Package inventory item limit exceeded")
+          require(self.version(detail, target) == item, "Package list/detail differs")
+          item["files"] = self.files(route)
+        versions.append(item)
+    else:
+      raise Refusal("Package inventory has no terminal page")
+    require(len(states) <= 1, "Inconsistent package association")
+    return {"target": target, "state": next(iter(states)) if states else "absent",
+            "versions": sorted(versions, key=lambda item: item["id"])}
+
+
+def package_check(work, config, mode, initial=False):
+  path = Path(work) / "package-target.json"
+  evidence = PackageInspection(work, config).inspect(None if initial else document(path))
+  allowed = {"absent", "unassociated", "linked"} if mode == "fresh" else {"unassociated", "linked"} if mode == "present" else {"linked"}
+  require(mode in ("fresh", "present", "linked") and evidence["state"] in allowed, "Required package association missing")
+  if initial:
+    write(path, evidence["target"])
+  return evidence
+
+
+def ensure_package(root, work, commit, config):
+  result_path = Path(work) / "package-result.json"
+  target = document(Path(work) / "package-target.json")
+  evidence = PackageInspection(work, config).inspect(target)
+  require(evidence["state"] != "absent", "Prepared package is absent")
+  if result_path.exists():
+    require(evidence["state"] == "linked", "Confirmed package association changed")
+    return document(result_path)
+  result = {"repository": target["full_name"], "state": "already linked", "writes": 0}
+  if evidence["state"] == "unassociated":
+    before = PackageInspection(work, config).inspect(target, content=True)
+    require(before["state"] == "unassociated" and
+            PackageInspection(work, config).inspect(target, content=True) == before, "Package changed before linking")
+    source(root, commit, remote=False)
+    require(settings(root, commit) == config, "Captured package settings changed")
+    operation = PackageInspection(work, config)
+    result |= {"state": "linked and verified", "writes": 1}
+    try:
+      status, _, body = http(work, "POST", config["gitea"] + operation.route + "/-/link/" + quote(operation.repo, safe=""))
+      require(status == 201 and body == b"", "Unexpected package link response; inspect without retry")
+    except CommandFailed:
+      result["state"] = "linked; lost response reconciled"
+    after = PackageInspection(work, config).inspect(target, content=True)
+    expected = before | {"state": "linked", "versions": [item | {"repository": target["id"]} for item in before["versions"]]}
+    require(after == expected, "Package link/content not confirmed; inspect without retry or rollback")
+  write(result_path, result)
+  return result
+
+
 def base_identity(root, commit, config):
   text = notes(root, commit, config)
   return {"format": "container-release-bash/1", "repository": config["repository"], "version": config["version"],
@@ -750,6 +900,12 @@ def dispatch(args):
   elif action == "inventory":
     root, work, output = args
     write(output, inventory(root, work, document(Path(work) / "settings.json")))
+  elif action in ("package-start", "package-check"):
+    work, mode = args
+    package_check(work, document(Path(work) / "settings.json"), mode, initial=action == "package-start")
+  elif action == "package-ensure":
+    root, work, commit = args
+    ensure_package(root, work, commit, document(Path(work) / "settings.json"))
   elif action == "make-tag":
     root, commit, reference, predecessor, output = args
     require(digest(reference) and (not predecessor or digest(predecessor)), "Invalid image digest")
