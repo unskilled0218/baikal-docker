@@ -7,7 +7,7 @@
 
 ## Maintainer workflow
 
-Version 0.3.0 adopts the Bash release workflow. Read [configuration and trust](release-configuration.md) and [publication/recovery](release-publication.md) before running it. Update root `VERSION`, the settings' notes path, and committed versioned notes together. Run checks and push a clean `main` separately.
+Version 0.3.1 strengthens the Bash release workflow with committed-input identity and Docker adapter verification. Read [configuration and trust](release-configuration.md) and [publication/recovery](release-publication.md) before running it. Update root `VERSION`, the settings' notes path, and committed versioned notes together. Run checks and push a clean `main` separately.
 
 ```sh
 ./scripts/release.sh --validate

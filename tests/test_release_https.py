@@ -5,13 +5,13 @@ import os
 from pathlib import Path
 import shutil
 import ssl
-import subprocess
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
 from tests.test_bash_release import helper_module
+from tests.fixtures.certificates import create_certificates
 
 
 class ReleaseHTTPSTests(unittest.TestCase):
@@ -22,21 +22,8 @@ class ReleaseHTTPSTests(unittest.TestCase):
         raise unittest.SkipTest("Real HTTPS checks require " + tool)
     cls.temporary = tempfile.TemporaryDirectory(prefix="baikal-https-", dir="/tmp/opencode" if Path("/tmp/opencode").exists() else None)
     cls.base = Path(cls.temporary.name)
-    def openssl(*args):
-      subprocess.run(["openssl", *args], check=True, capture_output=True, timeout=20)
-    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Fixture CA",
-            "-keyout", str(cls.base / "ca.key"), "-out", str(cls.base / "ca.pem"))
-    for name, host in (("server", "localhost"), ("wrong", "wrong.invalid")):
-      openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + host,
-              "-keyout", str(cls.base / (name + ".key")), "-out", str(cls.base / (name + ".csr")))
-      (cls.base / (name + ".ext")).write_text("subjectAltName=DNS:" + host + "\nextendedKeyUsage=serverAuth\n")
-      openssl("x509", "-req", "-in", str(cls.base / (name + ".csr")), "-CA", str(cls.base / "ca.pem"),
-              "-CAkey", str(cls.base / "ca.key"), "-CAcreateserial", "-days", "1",
-              "-extfile", str(cls.base / (name + ".ext")), "-out", str(cls.base / (name + ".pem")))
-
-  @classmethod
-  def tearDownClass(cls):
-    cls.temporary.cleanup()
+    cls.addClassCleanup(cls.temporary.cleanup)
+    create_certificates(cls.base)
 
   def setUp(self):
     self.data = helper_module()

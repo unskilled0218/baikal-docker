@@ -19,6 +19,10 @@ git diff --check
 
 Tests use disposable Git repositories, fake command ports, and temporary files. The native discovery tests use the installed real Docker CLI with disposable handshake-compatible plugins and a nonexistent daemon socket. They verify config-local precedence, competing plugin selection, isolated selection, executable replacement, and fallback evidence; fake Docker does not substitute for this gate. Missing Docker skips native discovery tests and leaves N2 unverified, even when the remaining suite passes.
 
+Source regressions cover both hidden index flags for every protected input, independent blob equality, missing/unsafe/oversized blobs, single-read parsing/hashes, and captured settings for authentication/registry reads. Later hidden changes stop build, tag publication, or release creation while preserving earlier accepted effects. A second clean checkout verifies a valid fixture publication without login or remote mutations. The outside-Git case protects the intentionally weaker, file-only `--validate` contract.
+
+Docker selector tests distinguish explicit positional/flag selectors from conflicting environment/current state. A fixture changes saved builder selection after preflight; committed disposable mutations removing the build or promotion pin must fail at the wrong-builder boundary, not at dirty-source validation. Context tests separately compare native CLI metadata and the production connection helper with the adapter's rules, before/after credential-free isolation. Test certificate generation is shared with the real HTTPS suite; no real user keys are used.
+
 The no-argument release command must never be run against the production project as a test. Application smoke checks use separately tagged local images and disposable containers without production bind mounts. Live publication needs separate authorization and an agreed clean pushed source/version.
 
 ## Safeguard migration map
@@ -34,5 +38,7 @@ The no-argument release command must never be run against the production project
 ## Evidence boundaries
 
 Native plugin discovery was exercised using Docker CLI 29.9.2 and installed Buildx v0.38.1, with daemon-free disposable plugins for competing-candidate scenarios. This proves client discovery behavior, not general version compatibility or live registry publication.
+
+Context conformance on Docker CLI 29.9.2 confirmed that a host override wins over an environment-only named/default context, while a named context without a host and a config-selected context preserve their endpoint. The native `--context` flag remains distinct and wins in the explicit-flag probe. This corrects an additional earlier fixture assumption uncovered during implementation; production routing was not changed to match the old plan's precedence claim. TCP tests inspect disposable CA/client metadata without a daemon TLS handshake. Missing Docker/OpenSSL leaves native context conformance unverified, independently of unit/fake-port results.
 
 The supported trust boundary is a running single-node native `docker` builder whose endpoint matches the selected daemon. `docker-container`, remote, and Kubernetes builders are blocked rather than inferring effective trust from a possibly changed configuration file. Configured TLS, emulation/runtime results, and real publication are distinct evidence categories. Record actual command results and missing environments in the task's implementation report; never relabel unavailable checks as passing.

@@ -106,7 +106,7 @@ class BashPublicationTests(unittest.TestCase):
                "notes": "notes.md", "token_file": str(self.token)}
     (self.root / "scripts/release.json").write_text(json.dumps(config))
     self.state_path = self.base / "state.json"
-    self.state_path.write_text(json.dumps({"objects": {}, "aliases": {}, "releases": []}))
+    self.state_path.write_text(json.dumps({"objects": {}, "aliases": {}, "releases": [], "root": str(self.root)}))
     self.environment = os.environ | {"GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
       "GIT_AUTHOR_EMAIL": "fixture@localhost", "GIT_COMMITTER_EMAIL": "fixture@localhost",
       "BASH_TEST_STATE": str(self.base), "PATH": str(self.bin) + ":" + os.environ["PATH"],
@@ -115,6 +115,7 @@ class BashPublicationTests(unittest.TestCase):
                 "DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "BUILDX_BUILDER"):
       self.environment.pop(key, None)
     port = ROOT / "tests/fixtures/bash_release_ports.py"
+    shutil.copyfile(ROOT / "tests/fixtures/docker_selection.py", self.bin / "docker_selection.py")
     for name in ("git", "curl", "docker"):
       target = self.bin / name
       shutil.copyfile(port, target)
@@ -200,6 +201,213 @@ class BashPublicationTests(unittest.TestCase):
     self.assertNotEqual(result.returncode, 0)
     self.assertIn("login", self.events())
     self.assert_no_writes()
+
+  def test_hidden_changes_to_every_protected_input_refuse_before_credentials_or_docker(self):
+    names = [*helper_module().RELEASE_INPUT_LIMITS, "notes.md"]
+    # A missing token ensures no later credential refusal can be mistaken for source proof.
+    self.token.unlink()
+    for flag in ("assume-unchanged", "skip-worktree"):
+      for name in names:
+        with self.subTest(flag=flag, name=name):
+          path = self.root / name
+          original = path.read_bytes()
+          self.git("update-index", "--" + flag, "--", name)
+          if name == "scripts/release.json":
+            path.write_text(json.dumps(json.loads(original) | {"username": "hidden-login"}))
+          else:
+            path.write_bytes(original + (b"\n" if name == "VERSION" else b"\n# Hidden valid input change\n"))
+          try:
+            self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
+            result = self.release()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Protected release input index flags refused", result.stderr)
+            self.assertEqual(self.events(), [], "Hidden inputs must stop before Docker, credentials, or publication")
+          finally:
+            path.write_bytes(original)
+            self.git("update-index", "--no-" + flag, "--", name)
+
+  def test_unchanged_protected_inputs_with_index_flags_are_explicitly_refused(self):
+    for flag in ("assume-unchanged", "skip-worktree"):
+      with self.subTest(flag=flag):
+        self.git("update-index", "--" + flag, "scripts/release.json")
+        try:
+          result = self.release()
+          self.assertNotEqual(result.returncode, 0)
+          self.assertIn("Protected release input index flags refused", result.stderr)
+          self.assertEqual(self.events(), [])
+        finally:
+          self.git("update-index", "--no-" + flag, "scripts/release.json")
+
+  def test_blob_equality_remains_required_independently_of_index_flag_diagnostics(self):
+    data = helper_module()
+    captured = self.git("rev-parse", "HEAD")
+    for name in ("scripts/release.json", "scripts/release-common.sh", "notes.md", "VERSION"):
+      path = self.root / name
+      original = path.read_bytes()
+      path.write_bytes(original + b"\n")
+      try:
+        with self.subTest(name=name), patch.object(data, "reject_index_flags", return_value=None):
+          with self.assertRaisesRegex(data.Refusal, "differs from captured commit"):
+            data.settings(self.root, captured)
+      finally:
+        path.write_bytes(original)
+
+  def test_settings_parse_and_hash_the_same_single_config_read(self):
+    data = helper_module()
+    original_read = data.read
+    config_path = self.root / "scripts/release.json"
+    original = config_path.read_bytes()
+    reads = []
+    def capture(path, limit=data.API_LIMIT):
+      if Path(path) == config_path:
+        reads.append(path)
+        if len(reads) > 1:
+          return data.canonical(json.loads(original) | {"username": "later-unchecked-login"})
+      return original_read(path, limit)
+    with patch.object(data, "read", side_effect=capture):
+      config = data.settings(self.root, self.git("rev-parse", "HEAD"))
+    self.assertEqual(len(reads), 1)
+    self.assertEqual(config["username"], json.loads(original)["username"])
+    self.assertEqual(config["config_hash"], data.sha(original))
+
+  def test_auth_and_registry_reads_use_the_compared_run_capture_not_changed_worktree_settings(self):
+    data = helper_module()
+    work = self.base / "captured-run"
+    work.mkdir()
+    captured = data.settings(self.root, self.git("rev-parse", "HEAD"))
+    data.write(work / "settings.json", captured)
+    path = self.root / "scripts/release.json"
+    original = path.read_bytes()
+    path.write_text(json.dumps(json.loads(original) | {"username": "uncommitted-login", "token_file": "/missing-token"}))
+    try:
+      with patch.dict(os.environ, {"GIT_TOKEN": str(self.token), "GIT_USERNAME": captured["username"]}), \
+           patch.object(data, "settings", side_effect=AssertionError("Must not reread live settings")):
+        data.auth(self.root, work)
+        self.assertEqual((work / "login").read_text(), captured["username"])
+        self.assertEqual((work / "token").read_text(), "SENTINEL_PRIVATE_TOKEN")
+        with patch.object(data, "registry", return_value=None) as registry, patch("sys.stdout"):
+          data.dispatch(["resolve", str(self.root), str(work), "latest"])
+        self.assertEqual(registry.call_args.args[1:3], (captured["gitea"], captured["image"]))
+    finally:
+      path.write_bytes(original)
+
+  def test_committed_blob_type_presence_and_per_input_limits_are_enforced(self):
+    data = helper_module()
+    (self.root / "linked").symlink_to("notes.md")
+    (self.root / "large-script").write_bytes(b"#" * 65537)
+    self.commit()
+    captured = self.git("rev-parse", "HEAD")
+    for name in ("linked", "scripts", "missing"):
+      with self.subTest(name=name), self.assertRaisesRegex(data.Refusal, "regular committed blob"):
+        data.blob(self.root, captured, name)
+    with self.assertRaisesRegex(data.Refusal, "byte limit"):
+      data.blob(self.root, captured, "large-script")
+    self.assertEqual(len(data.blob(self.root, captured, "large-script", data.API_LIMIT)), 65537)
+    with self.assertRaisesRegex(data.Refusal, "byte limit"):
+      data.blob(self.root, captured, "VERSION", 1)
+
+  def test_hidden_change_after_login_prevents_build(self):
+    self.change(inject_input={"stage": "login"})
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("input-change:login", self.events())
+    self.assertIn("Protected release input index flags refused", result.stderr)
+    self.assertIn("login", self.events())
+    self.assert_no_writes()
+
+  def test_hidden_change_after_build_prevents_tag_without_rollback(self):
+    self.change(inject_input={"stage": "build"})
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("input-change:build", self.events())
+    self.assertEqual(self.events().count("build"), 1)
+    self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post"})
+    self.assertIn("prepared", self.state())
+    self.assertTrue(any(name.startswith("rt-") for name in self.state()["aliases"]))
+
+  def test_hidden_change_after_promotion_prevents_release_without_rollback(self):
+    self.change(inject_input={"stage": "promote"})
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("input-change:promote", self.events())
+    self.assertEqual(self.events().count("tag-push"), 1)
+    self.assertEqual(self.events().count("promote"), 1)
+    self.assertNotIn("release-post", self.events())
+    self.assertEqual(self.state()["aliases"]["latest"], self.state()["prepared"])
+    self.assertTrue(self.git("ls-remote", "--tags", "origin", "refs/tags/v1.0.0"))
+
+  def test_completed_publication_verifies_from_second_clean_checkout(self):
+    first = self.release()
+    self.assertEqual(first.returncode, 0, first.stderr)
+    captured = self.git("rev-parse", "HEAD")
+    other = self.base / "second-checkout"
+    self.git("clone", "--quiet", "--branch", "main", str(self.base / "remote.git"), str(other))
+    self.root = other
+    alternate = self.base / "alternate-token"
+    alternate.write_bytes(self.token.read_bytes())
+    alternate.chmod(0o600)
+    self.token.unlink()
+    self.environment["GIT_TOKEN"] = str(alternate)
+    (self.base / "events").write_text("")
+    self.assertEqual(self.git("status", "--porcelain"), "")
+    self.assertEqual(self.git("rev-parse", "HEAD"), captured)
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("Publication verified", result.stdout)
+    self.assertNotIn("login", self.events())
+    self.assert_no_writes()
+
+  def test_captured_builder_wins_after_saved_current_changes(self):
+    self.connection()
+    self.change(flip_current=True, expected_builder="fixture-builder")
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    selections = [json.loads(line) for line in (self.base / "docker-selections").read_text().splitlines()]
+    pinned = [row for row in selections if row["operation"] in (["buildx", "inspect"], ["buildx", "build"], ["buildx", "imagetools"])]
+    self.assertEqual({row["builder"] for row in pinned}, {"fixture-builder"})
+
+  def test_removing_explicit_build_pin_is_detected_by_conflicting_selection(self):
+    self.connection()
+    script = self.root / "scripts/release.sh"
+    original = script.read_text()
+    changed = original.replace('buildx build --builder "$builder"', 'buildx build')
+    self.assertNotEqual(changed, original)
+    script.write_text(changed)
+    self.commit()  # Source guards must accept this disposable committed mutation.
+    self.change(flip_current=True, expected_builder="fixture-builder")
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("wrong-builder:build", self.events())
+    self.assertNotIn("index flags", result.stderr)
+    self.assert_no_writes()
+
+  def test_removing_explicit_promotion_pin_is_detected_by_conflicting_selection(self):
+    self.connection()
+    script = self.root / "scripts/release.sh"
+    original = script.read_text()
+    changed = original.replace('imagetools create --builder "$builder"', 'imagetools create')
+    self.assertNotEqual(changed, original)
+    script.write_text(changed)
+    self.commit()
+    self.change(flip_current=True, expected_builder="fixture-builder")
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("wrong-builder:promote", self.events())
+    self.assertEqual(self.events().count("build"), 1)
+    self.assertEqual(self.events().count("tag-push"), 1)
+    self.assertFalse(set(self.events()) & {"promote", "release-post"})
+
+  def test_validate_outside_git_uses_no_git_docker_credentials_or_state(self):
+    outside = self.base / "outside-git"
+    shutil.copytree(self.root, outside, ignore=shutil.ignore_patterns(".git"))
+    self.token.unlink()
+    result = subprocess.run(["bash", str(outside / "scripts/release.sh"), "--validate"], cwd=self.base,
+                            env=self.environment, capture_output=True, text=True, timeout=10)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.events(), [])
+    self.assertFalse((self.base / "docker-selections").exists())
+    self.assertFalse((outside / ".template-operation.lock").exists())
+    self.assertEqual(list(self.base.glob("bash-release.*")), [])
 
   def connection(self, context=None, host=None, configured=None, explicit_builder=False):
     directory = self.base / "original-docker"
@@ -363,17 +571,17 @@ class BashPublicationTests(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assert_connection_preserved("tcp://context.fixture.invalid:2376")
 
-  def test_explicit_named_context_keeps_precedence_over_host(self):
+  def test_host_overrides_environment_named_context_like_native_cli(self):
     self.connection(context="remote-builder", host="tcp://ignored.fixture.invalid:2376", explicit_builder=True)
     result = self.release()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assert_connection_preserved("tcp://context.fixture.invalid:2376")
+    self.assert_connection_preserved("tcp://ignored.fixture.invalid:2376")
 
-  def test_explicit_default_context_keeps_precedence_over_host(self):
-    self.connection(context="default", host="tcp://ignored.fixture.invalid:2376")
+  def test_explicit_default_context_preserves_host_endpoint(self):
+    self.connection(context="default", host="tcp://host.fixture.invalid:2376")
     result = self.release()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assert_connection_preserved("unix:///var/run/docker.sock")
+    self.assert_connection_preserved("tcp://host.fixture.invalid:2376")
 
   def test_default_connection_and_builder_are_preserved(self):
     self.connection()

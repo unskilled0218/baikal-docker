@@ -31,6 +31,12 @@ ITEM_LIMIT = 100000
 READ_SECONDS = 60
 MARKER = "container-release-bash/1\n"
 PLATFORMS = ["linux/amd64", "linux/arm64"]
+RELEASE_SCRIPTS = ("release.sh", "release-common.sh", "release-data.py")
+RELEASE_INPUT_LIMITS = {
+  "scripts/release.json": ANNOTATION_LIMIT,
+  "VERSION": 128,
+  **{"scripts/" + name: API_LIMIT for name in RELEASE_SCRIPTS},
+}
 
 
 class Refusal(Exception):
@@ -107,9 +113,33 @@ def regular(root, name):
   return path
 
 
-def settings(root):
+def reject_index_flags(root, names):
+  records = git(root, "--literal-pathspecs", "ls-files", "-v", "-z", "--", *names).split(b"\x00")
+  require(records.pop() == b"", "Incomplete release input index metadata")
+  observed = {}
+  for record in records:
+    require(len(record) > 2 and record[1:2] == b" ", "Invalid release input index metadata")
+    name = record[2:].decode("utf-8")
+    require(name not in observed, "Duplicate release input index metadata")
+    observed[name] = record[:1]
+  require(set(observed) == set(names), "Release inputs must be indexed regular committed files")
+  require(all(flag == b"H" for flag in observed.values()),
+          "Protected release input index flags refused; remove assume-unchanged/skip-worktree explicitly")
+
+
+def bind_inputs(root, commit, inputs, limits):
+  """Index diagnostics are additional policy, never proof of the captured bytes."""
+  reject_index_flags(root, list(inputs))
+  for name, raw in inputs.items():
+    require(raw == blob(root, commit, name, limits[name]), "Release input differs from captured commit: " + name)
+
+
+def settings(root, commit=None):
   root = Path(root)
-  config = document(regular(root, "scripts/release.json"), ANNOTATION_LIMIT)
+  inputs = {name: read(regular(root, name), limit) for name, limit in RELEASE_INPUT_LIMITS.items()}
+  if commit is not None:
+    bind_inputs(root, commit, inputs, RELEASE_INPUT_LIMITS)
+  config = decode(inputs["scripts/release.json"])
   fields = {"schema", "gitea", "repository", "image", "username", "token_file", "notes", "platforms"}
   require(isinstance(config, dict) and set(config) == fields and type(config["schema"]) is int and config["schema"] == 1,
           "Invalid Bash release configuration")
@@ -125,19 +155,20 @@ def settings(root):
   require(re.fullmatch(re.escape(origin.netloc + "/" + owner + "/") + name, config["image"]), "Image scope differs")
   require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", config["username"]), "Invalid login")
   require(config["platforms"] == PLATFORMS, "Require linux/amd64 and linux/arm64 in that order")
-  regular(root, config["notes"])
   regular(root, "Dockerfile")
   regular(root, ".dockerignore")
-  release_version = read(regular(root, "VERSION"), 128).decode().strip()
+  release_version = inputs["VERSION"].decode().strip()
   version(release_version)
   require(len(release_version) <= 16, "Version exceeds supported registry-tag length")
-  local_notes = read(regular(root, config["notes"]), ANNOTATION_LIMIT).decode("utf-8")
+  notes_raw = read(regular(root, config["notes"]), ANNOTATION_LIMIT)
+  if commit is not None:
+    bind_inputs(root, commit, {config["notes"]: notes_raw}, {config["notes"]: ANNOTATION_LIMIT})
+  local_notes = notes_raw.decode("utf-8")
   require(local_notes.startswith("# Release v" + release_version + "\n") and "\x00" not in local_notes,
           "Release notes heading differs from VERSION")
-  script_hash = sha(b"".join(name.encode() + b"\x00" + read(regular(root, "scripts/" + name)) for name in
-                             ("release.sh", "release-common.sh", "release-data.py")))
+  script_hash = sha(b"".join(name.encode() + b"\x00" + inputs["scripts/" + name] for name in RELEASE_SCRIPTS))
   return config | {"gitea": config["gitea"].rstrip("/"), "version": release_version, "tag": "v" + release_version,
-                   "config_hash": sha(read(root / "scripts/release.json", ANNOTATION_LIMIT)), "script_hash": script_hash}
+                   "config_hash": sha(inputs["scripts/release.json"]), "script_hash": script_hash}
 
 
 def capture(arguments, limit=REF_LIMIT, seconds=READ_SECONDS, input_data=None, streams=None):
@@ -240,8 +271,10 @@ def remote_key(value):
   return host.lower(), repository.removesuffix(".git")
 
 
-def source(root, expected=None, remote=True):
-  config = settings(root)
+def source(root, expected=None, remote=True, settings_output=None):
+  commit = git(root, "rev-parse", "HEAD").decode().strip()
+  require(re.fullmatch(r"[0-9a-f]{40}", commit) and (expected is None or expected == commit), "Captured source changed")
+  config = settings(root, commit)
   require(git(root, "branch", "--show-current").strip() == b"main", "Release requires main")
   require(not git(root, "status", "--porcelain", "--untracked-files=all"), "Release requires a clean checkout")
   for ignored in (".template-operation.lock", ".release-template/probe"):
@@ -256,24 +289,25 @@ def source(root, expected=None, remote=True):
     if not ssh and origin.port not in (None, 443):
       host += ":" + str(origin.port)
     require(remote_key(destination) == (host, config["repository"]), "Git destination differs")
-  commit = git(root, "rev-parse", "HEAD").decode().strip()
-  require(re.fullmatch(r"[0-9a-f]{40}", commit) and (expected is None or expected == commit), "Captured source changed")
   if remote:
     values = git(root, "ls-remote", "origin", "refs/heads/main").decode().split()
     require(values == [commit, "refs/heads/main"], "Remote main differs; push source separately")
+  require(git(root, "rev-parse", "HEAD").decode().strip() == commit, "Captured source changed")
+  if settings_output is not None:
+    write(settings_output, config)
   return commit
 
 
-def blob(root, commit, name):
+def blob(root, commit, name, limit=ANNOTATION_LIMIT):
   path_text(name)
   tree = git(root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", name, limit=ANNOTATION_LIMIT)
   entries = tree.rstrip(b"\x00").split(b"\x00")
-  require(len(entries) == 1 and b"\t" in entries[0], "Notes must be a regular committed blob")
+  require(len(entries) == 1 and b"\t" in entries[0], "Input must be a regular committed blob")
   fields, filename = entries[0].split(b"\t", 1)
   mode, kind, oid = fields.decode().split()
-  require(mode in ("100644", "100755") and kind == "blob" and filename.decode() == name, "Notes must be a regular committed blob")
-  require(int(git(root, "cat-file", "-s", oid)) <= ANNOTATION_LIMIT, "Notes exceed byte limit")
-  return git(root, "cat-file", "blob", oid, limit=ANNOTATION_LIMIT)
+  require(mode in ("100644", "100755") and kind == "blob" and filename.decode() == name, "Input must be a regular committed blob")
+  require(int(git(root, "cat-file", "-s", oid)) <= limit, "Committed input exceeds byte limit")
+  return git(root, "cat-file", "blob", oid, limit=limit)
 
 
 def notes(root, commit, config):
@@ -284,7 +318,8 @@ def notes(root, commit, config):
 
 
 def auth(root, work):
-  config = settings(root)
+  # Authentication uses only the run-owned, already compared input capture.
+  config = document(Path(work) / "settings.json")
   username = os.environ.get("GIT_USERNAME", config["username"])
   require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", username), "Invalid login")
   token_path = Path(os.environ.get("GIT_TOKEN", config["token_file"])).expanduser()
@@ -682,6 +717,10 @@ def dispatch(args):
     print("" if value is None else value if isinstance(value, str) else canonical(value).decode())
   elif action == "source":
     print(source(args[0], args[1] if len(args) > 1 else None))
+  elif action == "source-local":
+    print(source(args[0], remote=False, settings_output=args[1]))
+  elif action == "source-check":
+    source(args[0], args[1], remote=False)
   elif action == "auth":
     auth(*args)
   elif action == "docker-prepare":
@@ -702,30 +741,30 @@ def dispatch(args):
     print(status)
   elif action == "image":
     root, work, reference, commit, *missing = args
-    print(image(work, settings(root), reference, commit, bool(missing)))
+    print(image(work, document(Path(work) / "settings.json"), reference, commit, bool(missing)))
   elif action == "resolve":
     root, work, reference = args
-    config = settings(root)
+    config = document(Path(work) / "settings.json")
     result = registry(work, config["gitea"], config["image"], "manifests", reference, True)
     print(result[0] if result else "")
   elif action == "inventory":
     root, work, output = args
-    write(output, inventory(root, work, settings(root)))
+    write(output, inventory(root, work, document(Path(work) / "settings.json")))
   elif action == "make-tag":
     root, commit, reference, predecessor, output = args
     require(digest(reference) and (not predecessor or digest(predecessor)), "Invalid image digest")
-    value = base_identity(root, commit, settings(root)) | {"digest": reference, "predecessor": predecessor or None}
+    value = base_identity(root, commit, settings(root, commit)) | {"digest": reference, "predecessor": predecessor or None}
     write(output, value)
     print(create_tag(root, value))
   elif action == "inspect-tag":
     root, commit, oid, output = args
-    write(output, inspect_tag(root, commit, oid, settings(root)))
+    write(output, inspect_tag(root, commit, oid, settings(root, commit)))
   elif action == "release-check":
     root, commit, record = args
-    release_check(document(record), root, commit, settings(root))
+    release_check(document(record), root, commit, settings(root, commit))
   elif action == "payload":
     root, commit, output = args
-    config = settings(root)
+    config = settings(root, commit)
     write(output, {"tag_name": config["tag"], "target_commitish": commit, "name": config["tag"],
                    "body": notes(root, commit, config), "draft": False, "prerelease": False})
   elif action == "snapshot":

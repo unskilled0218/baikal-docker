@@ -5,8 +5,12 @@ data() { python3 -B "$root/scripts/release-data.py" "$@"; }
 field() { data field "$1" "$2"; }
 stop() { echo "Release stopped (${phase:-local setup}): $*; inspect partial state without rollback" >&2; exit 1; }
 run() { data run "$1" "$2" "$work/command.out" "${@:3}"; }
+source_guard() {
+  data source-check "$root" "$commit" || stop 'Cannot verify committed release inputs'
+}
 login() {
   data docker-check "$root" "$work"
+  source_guard
   data run-input 1048576 60 "$work/login.out" "$work/token" docker login "$registry_host" \
     --username "$(cat "$work/login")" --password-stdin
 }

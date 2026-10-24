@@ -41,7 +41,7 @@ trap cleanup EXIT
 trap 'echo "Publication incomplete/uncertain during $phase; inspect exact remaining objects without rollback" >&2' ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
-data settings "$root" "$work/settings.json"
+commit=$(data source-local "$root" "$work/settings.json") || stop 'Cannot verify local release source'
 tag=$(field "$work/settings.json" tag)
 version=$(field "$work/settings.json" version)
 origin=$(field "$work/settings.json" gitea)
@@ -54,7 +54,7 @@ original_docker_context=${DOCKER_CONTEXT-}
 original_docker_config=${DOCKER_CONFIG:-$HOME/.docker}
 data docker-prepare "$root" "$work"
 builder=$(field "$work/docker-evidence.json" builder.name)
-commit=$(data source "$root") || stop 'Cannot verify release source'
+data source "$root" "$commit" >/dev/null || stop 'Cannot verify release source'
 # Validate captured notes before reading credentials or doing any registry write.
 data payload "$root" "$commit" "$work/payload.json"
 registry_host=${image%%/*}
@@ -63,13 +63,14 @@ run 65536 60 docker context show
 context=$(cat "$work/command.out") || stop 'Cannot read selected Docker context'
 [[ -n "$context" && "$context" != *$'\n'* && "$context" != *$'\r'* ]] || stop 'Invalid selected Docker context'
 export DOCKER_CONFIG="$work/docker"
-# Selecting default here would override an otherwise host-only connection.
+# Retain explicit context selection; default still uses DOCKER_HOST when present.
 if [[ "$context" != default || -n "$original_docker_context" ]]; then
   export DOCKER_CONTEXT="$context"
 else
   unset DOCKER_CONTEXT
 fi
 data docker-check "$root" "$work"
+source_guard
 data auth "$root" "$work"
 phase='read-only startup classification'
 data inventory "$root" "$work" "$work/inventory.json"
@@ -107,6 +108,7 @@ if [[ -z "$prepared" ]]; then
   data snapshot "$root" "$commit" "$work/source"
   phase='staging build and immutable verification'
   data docker-check "$root" "$work"
+  source_guard
   run 16777216 7200 docker buildx build --builder "$builder" --platform linux/amd64,linux/arm64 --provenance=false \
     --metadata-file "$work/build.json" --push --tag "$image:$staging" \
     --label "org.opencontainers.image.version=$version" --label "org.opencontainers.image.revision=$commit" \
@@ -131,6 +133,7 @@ promotion_latest=$(data resolve "$root" "$work" latest) || stop 'Cannot read lat
 [[ "$promotion_latest" == "$predecessor" || "$promotion_latest" == "$prepared" ]] || stop 'Latest changed before promotion'
 if [[ "$promotion_latest" != "$prepared" ]]; then
   data docker-check "$root" "$work"
+  source_guard
   attempt run 1048576 60 docker buildx imagetools create --builder "$builder" --tag "$image:latest" "$image@$prepared"
 fi
 [[ $(data resolve "$root" "$work" latest) == "$prepared" ]] || stop 'Promotion not confirmed'

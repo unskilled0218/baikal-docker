@@ -10,6 +10,8 @@ import sys
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from docker_selection import default_endpoint, host_tls_material, select_builder, select_context
+
 
 base = Path(os.environ["BASH_TEST_STATE"])
 state_path = base / "state.json"
@@ -38,15 +40,26 @@ def store(value):
   return digest
 
 
+def inject_input(stage):
+  fault = state.get("inject_input")
+  if fault and fault["stage"] == stage:
+    state.pop("inject_input")
+    root = Path(state["root"])
+    subprocess.run(["/usr/bin/git", "-C", str(root), "update-index", "--assume-unchanged", "notes.md"], check=True)
+    with (root / "notes.md").open("a") as output:
+      output.write("\nHidden late note change.\n")
+    event("input-change:" + stage)
+    save()
+
+
 def docker_selection():
   directory = Path(os.environ.get("DOCKER_CONFIG") or str(Path.home() / ".docker"))
   configuration = json.loads((directory / "config.json").read_text()) if (directory / "config.json").exists() else {}
-  explicit = os.environ.get("DOCKER_CONTEXT") or None
   host = os.environ.get("DOCKER_HOST") or None
-  context = explicit or ("default" if host else configuration.get("currentContext", "default"))
+  context = select_context(os.environ, configuration)
   if context == "default":
-    endpoint = host if host and not explicit else "unix:///var/run/docker.sock"
-    tls = "host-tls" if host and not explicit and os.environ.get("DOCKER_TLS_VERIFY") else "local"
+    endpoint = default_endpoint(os.environ)
+    tls = "host-tls" if host and os.environ.get("DOCKER_TLS_VERIFY") else "local"
     if tls == "host-tls":
       assert (Path(os.environ["DOCKER_CERT_PATH"]) / "ca.pem").read_text() == "fixture-host-ca"
   else:
@@ -59,7 +72,7 @@ def docker_selection():
     tls = "context-tls"
   buildx = Path(os.environ.get("BUILDX_CONFIG") or str(directory / "buildx"))
   current = json.loads((buildx / "current").read_text()) if (buildx / "current").exists() else {}
-  builder = os.environ.get("BUILDX_BUILDER") or current.get("Name", "default")
+  builder = select_builder(arguments, os.environ, current)
   return {"operation": arguments[:2], "context": context, "endpoint": endpoint, "tls": tls, "builder": builder,
           "tls_verify": os.environ.get("DOCKER_TLS_VERIFY"), "cert_path": os.environ.get("DOCKER_CERT_PATH")}
 
@@ -154,8 +167,9 @@ if tool == "docker":
   elif arguments[:2] == ["context", "show"]:
     print(selection["context"])
   elif arguments[:2] == ["context", "inspect"]:
+    material = host_tls_material(os.environ) if selection["tls"] == "host-tls" else ["ca.pem"]
     print(json.dumps([{"Endpoints": {"docker": {"Host": selection["endpoint"], "SkipTLSVerify": False}},
-      "TLSMaterial": {"docker": ["ca.pem"]} if selection["tls"] != "local" else {}}]))
+      "TLSMaterial": {"docker": material} if selection["tls"] != "local" else {}}]))
   elif arguments[0] == "login":
     event("login")
     assert sys.stdin.read() == "SENTINEL_PRIVATE_TOKEN"
@@ -163,7 +177,14 @@ if tool == "docker":
     assert "credsStore" not in config and "credHelpers" not in config
     assert "SENTINEL_PRIVATE_TOKEN" not in json.dumps(config)
     assert "UNRELATED_AUTH_SENTINEL" not in json.dumps(config)
+    if state.get("flip_current"):
+      current = Path(os.environ["BUILDX_CONFIG"]) / "current"
+      current.write_text(json.dumps({"Name": "foreign-builder"}))
+    inject_input("login")
   elif arguments[:2] == ["buildx", "build"]:
+    if state.get("expected_builder") and selection["builder"] != state["expected_builder"]:
+      event("wrong-builder:build")
+      sys.exit(1)
     event("build")
     if state.get("hang_build"):
       time.sleep(20)
@@ -190,14 +211,19 @@ if tool == "docker":
     Path(arguments[arguments.index("--metadata-file") + 1]).write_text(json.dumps({
       "containerimage.digest": "sha256:" + "0" * 64 if state.get("bad_metadata") else oid}))
     save()
+    inject_input("build")
     if state.get("lose_build"):
       sys.exit(1)
   elif arguments[:3] == ["buildx", "imagetools", "create"]:
+    if state.get("expected_builder") and selection["builder"] != state["expected_builder"]:
+      event("wrong-builder:promote")
+      sys.exit(1)
     event("promote")
     state["aliases"]["latest"] = arguments[-1].split("@", 1)[1]
     if state.get("oversize_after_promotion"):
       state["oversized"] = True
     save()
+    inject_input("promote")
     if state.pop("lose_promotion", False):
       save()
       sys.exit(1)
