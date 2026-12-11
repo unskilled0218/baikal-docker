@@ -7,7 +7,7 @@
 
 ## Maintainer workflow
 
-Version 0.4.0 adds default [package association](package-association.md) to the Bash release workflow while retaining committed-input identity and Docker adapter verification. Read [configuration and trust](release-configuration.md) and [publication/recovery](release-publication.md) before running it. Update root `VERSION`, the settings' notes path, and committed versioned notes together. Run checks and push a clean `main` separately.
+Version 0.5.0 updates the bundled Baïkal application to 0.13.1 while retaining committed-input identity, default [package association](package-association.md), and Docker adapter verification. Read [configuration and trust](release-configuration.md) and [publication/recovery](release-publication.md) before running it. Update root `VERSION`, the settings' notes path, and committed versioned notes together. Run checks and push a clean `main` separately.
 
 ```sh
 ./scripts/release.sh --validate

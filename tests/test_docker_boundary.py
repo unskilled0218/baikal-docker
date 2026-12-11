@@ -220,7 +220,8 @@ class NativeContextConformanceTests(unittest.TestCase):
       os.environ.pop("DOCKER_CONTEXT", None)
     after = json.loads(self.native("context", "inspect", context))[0]
     self.assertEqual(after["Endpoints"], before["Endpoints"])
-    self.assertEqual(after["TLSMaterial"], before["TLSMaterial"])
+    for key in after["TLSMaterial"] | before["TLSMaterial"]:
+      self.assertEqual(sorted(after["TLSMaterial"].get(key, [])), sorted(before["TLSMaterial"].get(key, [])))
     self.assertEqual(self.data.connection(), (context, expected_endpoint))
 
   def test_default_context_host_routing_survives_isolation_without_daemon_access(self):

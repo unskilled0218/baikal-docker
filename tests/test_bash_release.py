@@ -25,8 +25,8 @@ class BashInterfaceTests(unittest.TestCase):
 
   def test_baikal_defaults_and_compose_deployment_are_preserved(self):
     dockerfile = (ROOT / "Dockerfile").read_text()
-    self.assertIn("ARG BAIKAL_VERSION=0.12.1", dockerfile)
-    self.assertIn("ARG BAIKAL_SHA256=0449abb72b151d39d9c08c63cb83a05d9e9adb065b1165ef6786b0b6a13d203c", dockerfile)
+    self.assertIn("ARG BAIKAL_VERSION=0.13.1", dockerfile)
+    self.assertIn("ARG BAIKAL_SHA256=c24875733394dcf4f2f95bb18dac0e9eacc4392082e1960f08122c18304ccd56", dockerfile)
     self.assertIn("sha256sum --check", dockerfile)
     self.assertIn("FROM php:8.4-apache-bookworm", dockerfile)
     compose = (ROOT / "docker-compose.yml").read_text()
