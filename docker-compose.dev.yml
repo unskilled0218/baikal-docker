@@ -1,32 +1,21 @@
 services:
   app:
-    image: python-node-non-root:3.12
+    image: git.l.an/dev/npm:latest
     container_name: baikal-docker
-    tty: true
     stdin_open: true
+    tty: true
     ports:
       - 5003:5000
-    working_dir: /home/dev/workdir/baikal-docker
-    group_add:
-      - "988"
+    environment:
+      PW_TEST_CONNECT_WS_ENDPOINT: ws://playwright:3000/
+    networks:
+      - development
+    working_dir: /home/container/workdir
     volumes:
-      - ./:/home/dev/workdir/
+      - ./:/home/container/workdir
       - /var/run/docker.sock:/var/run/docker.sock
-      - type: bind
-        source: ${HOME}/.ssh
-        target: /home/dev/.ssh
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${HOME}/.gitconfig
-        target: /home/dev/.gitconfig
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${HOME}/.config/git/token
-        target: /home/dev/.config/git/token
-        read_only: true
-        bind:
-          create_host_path: false
+
+networks:
+  development:
+    external: true
+    name: development
