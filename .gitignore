@@ -8,3 +8,4 @@ __pycache__/
 /.template-operation.lock
 /.release-template/
 /.template-transaction/
+command.md
