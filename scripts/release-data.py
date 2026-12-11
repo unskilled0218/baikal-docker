@@ -4,7 +4,6 @@
 import base64
 import fcntl
 import hashlib
-import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -12,7 +11,6 @@ import re
 import selectors
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -31,12 +29,6 @@ ITEM_LIMIT = 100000
 READ_SECONDS = 60
 MARKER = "container-release-bash/1\n"
 PLATFORMS = ["linux/amd64", "linux/arm64"]
-RELEASE_SCRIPTS = ("release.sh", "release-common.sh", "release-data.py")
-RELEASE_INPUT_LIMITS = {
-  "scripts/release.json": ANNOTATION_LIMIT,
-  "VERSION": 128,
-  **{"scripts/" + name: API_LIMIT for name in RELEASE_SCRIPTS},
-}
 
 
 class Refusal(Exception):
@@ -45,6 +37,13 @@ class Refusal(Exception):
 
 class CommandFailed(Refusal):
   pass
+
+
+class SetupRefusal(Refusal):
+  def __init__(self, phase, message, advice):
+    super().__init__(message)
+    self.phase = phase
+    self.advice = advice
 
 
 def require(value, message):
@@ -113,35 +112,11 @@ def regular(root, name):
   return path
 
 
-def reject_index_flags(root, names):
-  records = git(root, "--literal-pathspecs", "ls-files", "-v", "-z", "--", *names).split(b"\x00")
-  require(records.pop() == b"", "Incomplete release input index metadata")
-  observed = {}
-  for record in records:
-    require(len(record) > 2 and record[1:2] == b" ", "Invalid release input index metadata")
-    name = record[2:].decode("utf-8")
-    require(name not in observed, "Duplicate release input index metadata")
-    observed[name] = record[:1]
-  require(set(observed) == set(names), "Release inputs must be indexed regular committed files")
-  require(all(flag == b"H" for flag in observed.values()),
-          "Protected release input index flags refused; remove assume-unchanged/skip-worktree explicitly")
-
-
-def bind_inputs(root, commit, inputs, limits):
-  """Index diagnostics are additional policy, never proof of the captured bytes."""
-  reject_index_flags(root, list(inputs))
-  for name, raw in inputs.items():
-    require(raw == blob(root, commit, name, limits[name]), "Release input differs from captured commit: " + name)
-
-
-def settings(root, commit=None):
+def settings(root):
   root = Path(root)
-  inputs = {name: read(regular(root, name), limit) for name, limit in RELEASE_INPUT_LIMITS.items()}
-  if commit is not None:
-    bind_inputs(root, commit, inputs, RELEASE_INPUT_LIMITS)
-  config = decode(inputs["scripts/release.json"])
+  config = document(regular(root, "scripts/release.json"), ANNOTATION_LIMIT)
   fields = {"schema", "gitea", "repository", "image", "username", "token_file", "notes", "platforms"}
-  require(isinstance(config, dict) and set(config) == fields and type(config["schema"]) is int and config["schema"] == 1,
+  require(isinstance(config, dict) and set(config) == fields and type(config["schema"]) is int and config["schema"] in (1, 2),
           "Invalid Bash release configuration")
   require(all(isinstance(config[k], str) and config[k] and not re.search(r"[\x00-\x1f\x7f]", config[k])
               for k in fields - {"schema", "platforms"}), "Invalid configuration string")
@@ -155,23 +130,25 @@ def settings(root, commit=None):
   require(re.fullmatch(re.escape(origin.netloc + "/" + owner + "/") + name, config["image"]), "Image scope differs")
   require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", config["username"]), "Invalid login")
   require(config["platforms"] == PLATFORMS, "Require linux/amd64 and linux/arm64 in that order")
+  path_text(config["notes"])
+  notes_path = root / config["notes"]
+  if config["schema"] == 1 or notes_path.exists():
+    regular(root, config["notes"])
+  else:
+    require(notes_path.resolve().is_relative_to(root.resolve()) and not any(
+            p.is_symlink() for p in (notes_path, *notes_path.parents)), "Symlink notes path refused")
   regular(root, "Dockerfile")
   regular(root, ".dockerignore")
-  release_version = inputs["VERSION"].decode().strip()
+  release_version = read(regular(root, "VERSION"), 128).decode().strip()
   version(release_version)
   require(len(release_version) <= 16, "Version exceeds supported registry-tag length")
-  notes_raw = read(regular(root, config["notes"]), ANNOTATION_LIMIT)
-  if commit is not None:
-    bind_inputs(root, commit, {config["notes"]: notes_raw}, {config["notes"]: ANNOTATION_LIMIT})
-  local_notes = notes_raw.decode("utf-8")
-  require(local_notes.startswith("# Release v" + release_version + "\n") and "\x00" not in local_notes,
-          "Release notes heading differs from VERSION")
-  script_hash = sha(b"".join(name.encode() + b"\x00" + inputs["scripts/" + name] for name in RELEASE_SCRIPTS))
+  script_hash = sha(b"".join(name.encode() + b"\x00" + read(regular(root, "scripts/" + name)) for name in
+                             ("release.sh", "release-common.sh", "release-data.py")))
   return config | {"gitea": config["gitea"].rstrip("/"), "version": release_version, "tag": "v" + release_version,
-                   "config_hash": sha(inputs["scripts/release.json"]), "script_hash": script_hash}
+                   "config_hash": sha(read(root / "scripts/release.json", ANNOTATION_LIMIT)), "script_hash": script_hash}
 
 
-def capture(arguments, limit=REF_LIMIT, seconds=READ_SECONDS, input_data=None, streams=None):
+def capture(arguments, limit=REF_LIMIT, seconds=READ_SECONDS, input_data=None, streams=None, index=None):
   """Drain bounded pipes concurrently; terminate the whole owned process group on failure."""
   extra = streams or {}
   pipes, readers, limits = {}, {}, {}
@@ -186,6 +163,8 @@ def capture(arguments, limit=REF_LIMIT, seconds=READ_SECONDS, input_data=None, s
   try:
     environment = {k: v for k, v in os.environ.items() if k not in
                    ("GIT_TOKEN", "GIT_USERNAME", "FORGEJO_TOKEN", "FORGEJO_USER", "GITEA_TOKEN", "GITEA_USERNAME")}
+    if index is not None:
+      environment["GIT_INDEX_FILE"] = str(index)
     process = subprocess.Popen(arguments, stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                                env=environment, pass_fds=tuple(w for _, w in pipes.values()))
@@ -246,15 +225,15 @@ def capture(arguments, limit=REF_LIMIT, seconds=READ_SECONDS, input_data=None, s
           pass
 
 
-def command(arguments, limit=REF_LIMIT, seconds=READ_SECONDS, input_data=None):
-  status, output = capture(arguments, limit, seconds, input_data)
+def command(arguments, limit=REF_LIMIT, seconds=READ_SECONDS, input_data=None, index=None):
+  status, output = capture(arguments, limit, seconds, input_data, index=index)
   if status != 0:
     raise CommandFailed("Command failed: " + Path(arguments[0]).name)
   return output["stdout"]
 
 
-def git(root, *args, limit=REF_LIMIT, input_data=None):
-  return command(["git", "-C", str(root), *args], limit=limit, input_data=input_data)
+def git(root, *args, limit=REF_LIMIT, input_data=None, index=None):
+  return command(["git", "-C", str(root), *args], limit=limit, input_data=input_data, index=index)
 
 
 def remote_key(value):
@@ -271,43 +250,41 @@ def remote_key(value):
   return host.lower(), repository.removesuffix(".git")
 
 
-def source(root, expected=None, remote=True, settings_output=None):
-  commit = git(root, "rev-parse", "HEAD").decode().strip()
-  require(re.fullmatch(r"[0-9a-f]{40}", commit) and (expected is None or expected == commit), "Captured source changed")
-  config = settings(root, commit)
+def source(root, expected=None, remote=True):
+  config = settings(root)
   require(git(root, "branch", "--show-current").strip() == b"main", "Release requires main")
   require(not git(root, "status", "--porcelain", "--untracked-files=all"), "Release requires a clean checkout")
   for ignored in (".template-operation.lock", ".release-template/probe"):
     git(root, "check-ignore", "--quiet", ignored)
   origin = urlsplit(config["gitea"])
-  for arguments in (("remote", "get-url", "--all", "origin"), ("remote", "get-url", "--push", "--all", "origin")):
-    destinations = git(root, *arguments).decode().splitlines()
-    require(len(destinations) == 1, "Require exactly one Git destination")
-    destination = destinations[0].strip()
+  for arguments in (("remote", "get-url", "origin"), ("remote", "get-url", "--push", "--all", "origin")):
+    destinations = git(root, *arguments).decode().removesuffix("\n").split("\n")
+    require(len(destinations) == 1 and destinations[0] and not re.search(r"[\x00-\x20\x7f]", destinations[0]),
+            "Require one valid effective Git destination")
+    destination = destinations[0]
     ssh = destination.startswith("ssh://") or re.fullmatch(r"[^/@:]+@[^/:]+:[^\s]+", destination)
     host = origin.hostname.lower()
     if not ssh and origin.port not in (None, 443):
       host += ":" + str(origin.port)
     require(remote_key(destination) == (host, config["repository"]), "Git destination differs")
+  commit = git(root, "rev-parse", "HEAD").decode().strip()
+  require(re.fullmatch(r"[0-9a-f]{40}", commit) and (expected is None or expected == commit), "Captured source changed")
   if remote:
     values = git(root, "ls-remote", "origin", "refs/heads/main").decode().split()
     require(values == [commit, "refs/heads/main"], "Remote main differs; push source separately")
-  require(git(root, "rev-parse", "HEAD").decode().strip() == commit, "Captured source changed")
-  if settings_output is not None:
-    write(settings_output, config)
   return commit
 
 
-def blob(root, commit, name, limit=ANNOTATION_LIMIT):
+def blob(root, commit, name):
   path_text(name)
   tree = git(root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", name, limit=ANNOTATION_LIMIT)
   entries = tree.rstrip(b"\x00").split(b"\x00")
-  require(len(entries) == 1 and b"\t" in entries[0], "Input must be a regular committed blob")
+  require(len(entries) == 1 and b"\t" in entries[0], "Notes must be a regular committed blob")
   fields, filename = entries[0].split(b"\t", 1)
   mode, kind, oid = fields.decode().split()
-  require(mode in ("100644", "100755") and kind == "blob" and filename.decode() == name, "Input must be a regular committed blob")
-  require(int(git(root, "cat-file", "-s", oid)) <= limit, "Committed input exceeds byte limit")
-  return git(root, "cat-file", "blob", oid, limit=limit)
+  require(mode in ("100644", "100755") and kind == "blob" and filename.decode() == name, "Notes must be a regular committed blob")
+  require(int(git(root, "cat-file", "-s", oid)) <= ANNOTATION_LIMIT, "Notes exceed byte limit")
+  return git(root, "cat-file", "blob", oid, limit=ANNOTATION_LIMIT)
 
 
 def notes(root, commit, config):
@@ -317,9 +294,29 @@ def notes(root, commit, config):
   return text
 
 
+def docker_plugin_dirs(original):
+  path = original / "config.json"
+  try:
+    metadata = path.stat()
+  except FileNotFoundError:
+    config = {}
+  else:
+    require(stat.S_ISREG(metadata.st_mode), "Docker configuration must be regular")
+    config = document(path, CONFIG_LIMIT)
+  require(isinstance(config, dict), "Invalid Docker configuration")
+  field = "cliPluginsExtraDirs"
+  require(all(key == field or key.casefold() != field.casefold() for key in config),
+          "Docker plugin discovery requires canonical cliPluginsExtraDirs spelling")
+  directories = config.get(field)
+  if directories is None:
+    directories = []
+  require(isinstance(directories, list) and all(isinstance(value, str) and value and
+          not re.search(r"[\x00-\x1f\x7f]", value) for value in directories), "Invalid Docker plugin directories")
+  return [os.path.abspath(value) for value in directories] + [str(original / "cli-plugins")]
+
+
 def auth(root, work):
-  # Authentication uses only the run-owned, already compared input capture.
-  config = document(Path(work) / "settings.json")
+  config = settings(root)
   username = os.environ.get("GIT_USERNAME", config["username"])
   require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", username), "Invalid login")
   token_path = Path(os.environ.get("GIT_TOKEN", config["token_file"])).expanduser()
@@ -341,151 +338,16 @@ def auth(root, work):
   (work / "api.curl").write_text('header = "Authorization: token ' + token + '"\n')
   basic = base64.b64encode((username + ":" + token).encode()).decode()
   (work / "registry.curl").write_text('header = "Authorization: Basic ' + basic + '"\n')
+  original = Path(os.path.abspath(os.environ.get("DOCKER_CONFIG") or str(Path.home() / ".docker")))
+  docker = work / "docker"
+  docker.mkdir()
+  write(docker / "config.json", {"auths": {urlsplit(config["gitea"]).netloc: {}},
+                               "cliPluginsExtraDirs": docker_plugin_dirs(original)})
+  if (original / "contexts").is_dir():
+    shutil.copytree(original / "contexts", docker / "contexts")
   for path in work.iterdir():
     if path.is_file():
       path.chmod(0o600)
-
-
-def plugin_identity():
-  """Ask Docker which plugin it selected; never infer selection from version or PATH."""
-  inventory = decode(command(["docker", "info", "--format", "{{json .ClientInfo.Plugins}}"], CONFIG_LIMIT))
-  require(isinstance(inventory, list), "Docker client plugin inventory unavailable")
-  matches = [entry for entry in inventory if isinstance(entry, dict) and entry.get("Name") == "buildx"]
-  require(len(matches) == 1 and not matches[0].get("Err"), "Buildx plugin selection is ambiguous or invalid")
-  selected = matches[0].get("Path")
-  require(isinstance(selected, str) and Path(selected).is_absolute(), "Buildx needs an absolute selected path")
-  path = Path(selected).resolve(strict=True)
-  # Bound hashing without assuming that a native Buildx binary fits the JSON input budget.
-  with path.open("rb") as source_file:
-    before = os.fstat(source_file.fileno())
-    require(stat.S_ISREG(before.st_mode) and os.access(path, os.X_OK) and before.st_size <= 268435456,
-            "Buildx must be a bounded regular executable")
-    checksum = hashlib.sha256()
-    size = 0
-    for chunk in iter(lambda: source_file.read(1048576), b""):
-      size += len(chunk)
-      require(size <= 268435456, "Buildx exceeds hashing byte limit")
-      checksum.update(chunk)
-    after = os.fstat(source_file.fileno())
-  identity = lambda metadata: (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_mode)
-  require(size == before.st_size and identity(before) == identity(after) == identity(path.stat()), "Buildx changed during discovery")
-  return {"path": str(path), "device": after.st_dev, "inode": after.st_ino, "size": after.st_size,
-          "mtime": after.st_mtime_ns, "digest": "sha256:" + checksum.hexdigest()}
-
-
-def registry_security(info, authority, endpoint):
-  """Retain the legacy fail-closed daemon policy, independent of curl HTTPS trust."""
-  require(isinstance(info, dict) and isinstance(info.get("IndexConfigs"), dict) and
-          isinstance(info.get("InsecureRegistryCIDRs"), list), "Daemon registry security metadata unavailable")
-  entry = info["IndexConfigs"].get(authority)
-  require(entry is None or isinstance(entry, dict) and entry.get("Secure") is True,
-          "Target registry is configured as insecure")
-  host = urlsplit("https://" + authority).hostname
-  try:
-    try:
-      addresses = {ipaddress.ip_address(host)}
-    except ValueError:
-      addresses = {ipaddress.ip_address(item[4][0]) for item in socket.getaddrinfo(host, None)}
-    networks = [ipaddress.ip_network(value) for value in info["InsecureRegistryCIDRs"]]
-  except (OSError, ValueError, TypeError):
-    raise Refusal("Cannot verify target DNS/CIDR security") from None
-  require(addresses and not any(address in network for address in addresses for network in networks),
-          "Target registry resolves inside an insecure registry CIDR")
-  if not endpoint.startswith("unix://") and entry is None:
-    try:
-      ipaddress.ip_address(host)
-    except ValueError:
-      raise Refusal("Remote daemon DNS is unverifiable without an explicitly secure target") from None
-  return {"registry": info, "addresses": sorted(str(address) for address in addresses)}
-
-
-def connection():
-  context = command(["docker", "context", "show"], ANNOTATION_LIMIT).decode().strip()
-  require(context and not re.search(r"[\x00-\x20\x7f]", context), "Invalid Docker context")
-  explicit = os.environ.get("DOCKER_CONTEXT")
-  host = os.environ.get("DOCKER_HOST")
-  if context == "default" and not explicit and host:
-    endpoint = host
-  else:
-    records = decode(command(["docker", "context", "inspect", context], CONFIG_LIMIT))
-    require(isinstance(records, list) and len(records) == 1, "Docker context metadata unavailable")
-    selected = records[0]["Endpoints"]["docker"]
-    require(selected.get("SkipTLSVerify", False) is False, "Docker context disables TLS verification")
-    endpoint = selected["Host"]
-    if endpoint.startswith("tcp://"):
-      require(bool(records[0].get("TLSMaterial", {}).get("docker")),
-              "TCP Docker context has no verifiable TLS material")
-  require(isinstance(endpoint, str) and endpoint, "Docker endpoint unavailable")
-  if endpoint.startswith("tcp://"):
-    require(bool(os.environ.get("DOCKER_TLS_VERIFY")) or context != "default",
-            "Remote Docker connection must verify TLS")
-  else:
-    require(endpoint.startswith(("unix://", "ssh://")), "Unsupported Docker endpoint transport")
-  return context, endpoint
-
-
-def builder_evidence(name=None):
-  text = command(["docker", "buildx", "inspect", *([name] if name else [])], CONFIG_LIMIT).decode()
-  header, separator, nodes = text.partition("\nNodes:")
-  require(separator, "Builder identity unavailable")
-  def single(label, source):
-    values = re.findall(r"^" + re.escape(label) + r":\s*(\S[^\n]*)$", source, re.MULTILINE)
-    require(len(values) == 1, "Ambiguous builder " + label)
-    return values[0].strip()
-  builder = single("Name", header)
-  driver = single("Driver", header)
-  require(name is None or builder == name, "Selected builder changed")
-  # A mounted buildkitd.toml does not prove which bytes a running container loaded.
-  # Without authoritative loaded configuration, independent BuildKit trust is unprovable.
-  require(driver == "docker", "Builder trust uninspectable: only native docker driver is verified; docker-container/remote/kubernetes refused")
-  require(not re.search(r"^\s*(?:BuildKit daemon flags|Driver Options):", text, re.MULTILINE),
-          "Builder overrides are not supported")
-  node = single("Name", nodes)
-  endpoint = single("Endpoint", nodes)
-  require(single("Status", nodes) == "running", "Builder must already be running")
-  matches = re.findall(r"^\s*Platforms:\s*(.+)$", nodes, re.MULTILINE)
-  advertised = {value.strip().rstrip("*") for line in matches for value in line.split(",")}
-  require(set(PLATFORMS) <= advertised, "Builder must advertise linux/amd64 and linux/arm64")
-  return {"name": builder, "driver": driver, "node": node, "endpoint": endpoint}
-
-
-def docker_evidence(root, builder=None):
-  plugin = plugin_identity()
-  context, endpoint = connection()
-  selected = builder_evidence(builder)
-  require(selected["endpoint"] in (context, endpoint), "Builder uses a different daemon trust boundary")
-  info = decode(command(["docker", "info", "--format", "{{json .RegistryConfig}}"], CONFIG_LIMIT))
-  engine = decode(command(["docker", "info", "--format", "{{json .ID}}"], ANNOTATION_LIMIT))
-  require(isinstance(engine, str) and engine, "Docker daemon identity unavailable")
-  trust = registry_security(info, urlsplit(settings(root)["gitea"]).netloc, endpoint)
-  return {"plugin": plugin, "context": context, "endpoint": endpoint, "engine": engine, "builder": selected, "trust": trust}
-
-
-def docker_prepare(root, work):
-  work = Path(work)
-  captured = docker_evidence(root)
-  write(work / "docker-evidence.json", captured)
-  original = Path(os.environ.get("DOCKER_CONFIG") or str(Path.home() / ".docker"))
-  private = work / "docker"
-  isolate_docker(original, private, captured["plugin"])
-
-
-def isolate_docker(original, private, plugin):
-  """Preserve only connection metadata and the exact selected plugin, never auth/helpers."""
-  private.mkdir()
-  write(private / "config.json", {"auths": {}})
-  if (original / "contexts").is_dir():
-    shutil.copytree(original / "contexts", private / "contexts")
-  plugins = private / "cli-plugins"
-  plugins.mkdir()
-  (plugins / "docker-buildx").symlink_to(plugin["path"])
-
-
-def docker_check(root, work):
-  captured = document(Path(work) / "docker-evidence.json")
-  current = docker_evidence(root, captured["builder"]["name"])
-  require(current == captured, "Docker plugin, connection, builder, or trust evidence changed")
-  command(["docker", "buildx", "version"], ANNOTATION_LIMIT)
 
 
 def http(work, method, url, auth_name="api.curl", payload=None, limit=API_LIMIT, seconds=READ_SECONDS):
@@ -513,6 +375,66 @@ def http(work, method, url, auth_name="api.curl", payload=None, limit=API_LIMIT,
       require(key not in headers or key not in ("docker-content-digest", "www-authenticate"), "Duplicate HTTP evidence header")
       headers[key] = value.strip()
   return code, headers, output["body"]
+
+
+def api_document(work, url):
+  status, _, body = http(work, "GET", url)
+  require(status == 200, "Package association evidence unavailable")
+  return decode(body)
+
+
+def repository_identity(record, repository):
+  owner, name = repository.split("/")
+  require(isinstance(record, dict) and type(record.get("id")) is int and record["id"] > 0 and
+          record.get("full_name") == repository and record.get("name") == name and
+          isinstance(record.get("owner"), dict) and record["owner"].get("login") == owner,
+          "Package repository identity differs")
+  return record["id"]
+
+
+def package_routes(config):
+  _, owner, name = config["image"].split("/")
+  base = config["gitea"] + "/api/v1/"
+  package = base + "packages/" + quote(owner, safe="") + "/container/" + quote(name, safe="")
+  target = base + "repos/" + "/".join(quote(part, safe="") for part in config["repository"].split("/"))
+  link = package + "/-/link/" + quote(config["repository"].split("/")[1], safe="")
+  return target, package + "/latest", link
+
+
+def package_linked(work, config, package_url, target_id):
+  record = api_document(work, package_url)
+  _, owner, name = config["image"].split("/")
+  require(isinstance(record, dict) and type(record.get("id")) is int and record["id"] > 0 and
+          isinstance(record.get("owner"), dict) and record["owner"].get("login") == owner and
+          record.get("type") == "container" and record.get("name") == name and
+          record.get("version") == "latest" and "repository" in record, "Package identity or association evidence differs")
+  if record["repository"] is None:
+    return False
+  require(repository_identity(record["repository"], config["repository"]) == target_id,
+          "Package is linked to a different repository; reassignment refused")
+  return True
+
+
+def package_association(work, config, ensure=False):
+  """Use Gitea's link-if-unlinked operation under operator writer exclusion."""
+  target_url, package_url, link_url = package_routes(config)
+  target_id = repository_identity(api_document(work, target_url), config["repository"])
+  if package_linked(work, config, package_url, target_id):
+    return
+  require(ensure, "Package is not linked to the configured repository")
+  # Refresh both identities immediately before mutation; never treat failed reads as permission.
+  require(repository_identity(api_document(work, target_url), config["repository"]) == target_id,
+          "Package target repository changed")
+  if package_linked(work, config, package_url, target_id):
+    return
+  try:
+    status, _, _ = http(work, "POST", link_url)
+    require(status == 201, "Package association POST failed; inspect without rollback")
+  except CommandFailed:
+    # The server may have accepted the write. Reconcile once without repeating it.
+    pass
+  require(package_linked(work, config, package_url, target_id),
+          "Package association incomplete or uncertain; inspect without rollback")
 
 
 def registry(work, origin, image, kind, reference, missing=False):
@@ -578,7 +500,7 @@ def image(work, config, reference, commit, missing=False):
 def inventory(root, work, config):
   started = time.monotonic()
   pages = items = size = 0
-  release = None
+  release = previous = None
   for resource in ("releases", "tags"):
     fingerprints, identities = set(), set()
     for page in range(1, PAGE_LIMIT + 1):
@@ -610,6 +532,8 @@ def inventory(root, work, config):
             release = value
           if not value["draft"] and not value["prerelease"]:
             require(name.startswith("v") and version(name[1:]) <= version(config["version"]), "Newer or unrecognized publication")
+            if name != config["tag"] and (previous is None or version(name[1:]) > version(previous[1:])):
+              previous = name
     else:
       raise Refusal("Inventory has no terminal page")
   remaining = 600 - (time.monotonic() - started)
@@ -627,157 +551,84 @@ def inventory(root, work, config):
   require(items <= ITEM_LIMIT, "Inventory item limit exceeded")
   ref = "refs/tags/" + config["tag"]
   require(ref in advertised or ref + "^{}" not in advertised, "Missing direct tag advertisement")
-  return {"release": release, "object": advertised.get(ref), "commit": advertised.get(ref + "^{}")}
-
-
-class PackageInspection:
-  """One bounded, same-origin package evidence pass; no remote mutation here."""
-
-  def __init__(self, work, config):
-    self.work, self.config = work, config
-    self.owner, self.repo = config["repository"].split("/")
-    self.name = config["image"].split("/")[-1]
-    origin = urlsplit(config["gitea"])
-    require(origin.scheme == "https" and config["image"].startswith(origin.netloc + "/" + self.owner + "/") and
-            re.fullmatch(r"[a-z0-9][a-z0-9._-]*", self.name), "Invalid package target")
-    self.base = "/api/v1/packages/" + quote(self.owner, safe="")
-    self.route = self.base + "/container/" + quote(self.name, safe="")
-    self.started, self.size, self.items = time.monotonic(), 0, 0
-
-  def get(self, route):
-    require(route.startswith("/api/v1/") and not route.startswith("//"), "Invalid package API route")
-    remaining = 600 - (time.monotonic() - self.started)
-    require(remaining > 0, "Package inventory timed out")
-    status, _, raw = http(self.work, "GET", self.config["gitea"] + route, seconds=min(READ_SECONDS, remaining))
-    self.size += len(raw)
-    require(len(raw) <= API_LIMIT and self.size <= INVENTORY_LIMIT and
-            time.monotonic() - self.started < 600, "Package inventory byte/time budget exceeded")
-    require(status == 200, "Package evidence unavailable")
-    return decode(raw)
-
-  def rows(self, values):
-    require(isinstance(values, list), "Expected package array")
-    self.items += len(values)
-    require(self.items <= ITEM_LIMIT, "Package inventory item limit exceeded")
-
-  def target(self):
-    value = self.get("/api/v1/repos/" + quote(self.owner, safe="") + "/" + quote(self.repo, safe=""))
-    require(isinstance(value, dict) and type(value.get("id")) is int and value["id"] > 0 and
-            value.get("full_name") == self.config["repository"] and value.get("has_packages") is True,
-            "Repository package target differs")
-    owner = value.get("owner")
-    require(isinstance(owner, dict) and owner.get("login") == self.owner and
-            type(owner.get("id")) is int and owner["id"] > 0, "Repository owner differs")
-    return {"id": value["id"], "full_name": value["full_name"], "owner_id": owner["id"], "owner": owner["login"]}
-
-  def version(self, value, target):
-    require(isinstance(value, dict) and type(value.get("id")) is int and value["id"] > 0 and
-            isinstance(value.get("version"), str) and value["version"] and value["version"] not in (".", "..") and
-            not re.search(r"[\x00-\x1f\x7f]", value["version"]) and
-            isinstance(value.get("created_at"), str) and value["created_at"], "Invalid package version identity")
-    require(value.get("name") == self.name and value.get("type") == "container" and
-            isinstance(value.get("owner"), dict) and value["owner"].get("login") == self.owner and
-            type(value["owner"].get("id")) is int and value["owner"]["id"] == target["owner_id"], "Package owner/scope differs")
-    require("repository" in value, "Missing package association")
-    repo = value["repository"]
-    require(repo is None or (isinstance(repo, dict) and type(repo.get("id")) is int and
-            repo["id"] == target["id"] and repo.get("full_name") == target["full_name"]), "Foreign package association")
-    return {key: value[key] for key in ("id", "version", "created_at", "name", "type")} | {
-      "owner_id": target["owner_id"], "repository": None if repo is None else target["id"]}
-
-  def files(self, route):
-    values = self.get(route + "/files")
-    self.rows(values)
-    require(values, "Package file evidence missing")
-    result, identities, names = [], set(), set()
-    for value in values:
-      require(isinstance(value, dict) and type(value.get("id")) is int and value["id"] > 0 and
-              value["id"] not in identities and isinstance(value.get("name"), str) and value["name"] and value["name"] not in names and
-              type(value.get("size")) is int and value["size"] >= 0 and
-              isinstance(value.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", value["sha256"]),
-              "Invalid/duplicate package file evidence")
-      identities.add(value["id"])
-      names.add(value["name"])
-      result.append({key: value[key] for key in ("id", "name", "size", "sha256")})
-    return sorted(result, key=lambda item: item["id"])
-
-  def inspect(self, expected=None, content=False):
-    target = self.target()
-    require(expected is None or target == expected, "Repository package identity changed")
-    versions, ids, names, fingerprints, states = [], set(), set(), set(), set()
-    for page in range(1, PAGE_LIMIT + 1):
-      values = self.get(self.base + "?" + urlencode({"type": "container", "q": self.name, "limit": 100, "page": page}))
-      self.rows(values)
-      require(len(values) <= 100, "Package page exceeds limit")
-      if not values:
-        break
-      fingerprint = sha(canonical(values))
-      require(fingerprint not in fingerprints, "Package pagination did not advance")
-      fingerprints.add(fingerprint)
-      for value in values:
-        require(isinstance(value, dict) and isinstance(value.get("name"), str) and
-                value.get("type") == "container" and isinstance(value.get("owner"), dict) and
-                value["owner"].get("login") == self.owner and value["owner"].get("id") == target["owner_id"],
-                "Malformed package candidate")
-        if value["name"] != self.name:
-          continue
-        item = self.version(value, target)
-        require(item["id"] not in ids and item["version"] not in names, "Duplicate package version")
-        ids.add(item["id"])
-        names.add(item["version"])
-        states.add("unassociated" if item["repository"] is None else "linked")
-        if content:
-          route = self.route + "/" + quote(item["version"], safe="")
-          detail = self.get(route)
-          self.items += 1
-          require(self.items <= ITEM_LIMIT, "Package inventory item limit exceeded")
-          require(self.version(detail, target) == item, "Package list/detail differs")
-          item["files"] = self.files(route)
-        versions.append(item)
-    else:
-      raise Refusal("Package inventory has no terminal page")
-    require(len(states) <= 1, "Inconsistent package association")
-    return {"target": target, "state": next(iter(states)) if states else "absent",
-            "versions": sorted(versions, key=lambda item: item["id"])}
-
-
-def package_check(work, config, mode, initial=False):
-  path = Path(work) / "package-target.json"
-  evidence = PackageInspection(work, config).inspect(None if initial else document(path))
-  allowed = {"absent", "unassociated", "linked"} if mode == "fresh" else {"unassociated", "linked"} if mode == "present" else {"linked"}
-  require(mode in ("fresh", "present", "linked") and evidence["state"] in allowed, "Required package association missing")
-  if initial:
-    write(path, evidence["target"])
-  return evidence
-
-
-def ensure_package(root, work, commit, config):
-  result_path = Path(work) / "package-result.json"
-  target = document(Path(work) / "package-target.json")
-  evidence = PackageInspection(work, config).inspect(target)
-  require(evidence["state"] != "absent", "Prepared package is absent")
-  if result_path.exists():
-    require(evidence["state"] == "linked", "Confirmed package association changed")
-    return document(result_path)
-  result = {"repository": target["full_name"], "state": "already linked", "writes": 0}
-  if evidence["state"] == "unassociated":
-    before = PackageInspection(work, config).inspect(target, content=True)
-    require(before["state"] == "unassociated" and
-            PackageInspection(work, config).inspect(target, content=True) == before, "Package changed before linking")
-    source(root, commit, remote=False)
-    require(settings(root, commit) == config, "Captured package settings changed")
-    operation = PackageInspection(work, config)
-    result |= {"state": "linked and verified", "writes": 1}
-    try:
-      status, _, body = http(work, "POST", config["gitea"] + operation.route + "/-/link/" + quote(operation.repo, safe=""))
-      require(status == 201 and body == b"", "Unexpected package link response; inspect without retry")
-    except CommandFailed:
-      result["state"] = "linked; lost response reconciled"
-    after = PackageInspection(work, config).inspect(target, content=True)
-    expected = before | {"state": "linked", "versions": [item | {"repository": target["id"]} for item in before["versions"]]}
-    require(after == expected, "Package link/content not confirmed; inspect without retry or rollback")
-  write(result_path, result)
+  result = {"release": release, "object": advertised.get(ref), "commit": advertised.get(ref + "^{}")}
+  if config.get("schema") == 2 and previous:
+    previous_ref = "refs/tags/" + previous
+    require(previous_ref in advertised, "Previous release has no remote Git tag")
+    result.update(previous=previous, previous_commit=advertised.get(previous_ref + "^{}", advertised[previous_ref]))
   return result
+
+
+def next_minor(current):
+  major, minor, _ = version(current)
+  result = f"{major}.{minor + 1}.0"
+  require(len(result) <= 16, "Next minor exceeds version length limit")
+  return result
+
+
+def push_metadata(root, work, parent, files, subject):
+  # Build the commit off-checkout so a rejected push leaves no staged or modified files.
+  index = Path(work) / "metadata.index"
+  git(root, "read-tree", parent, index=index)
+  for path, content in files.items():
+    oid = git(root, "hash-object", "-w", "--stdin", input_data=content).decode().strip()
+    git(root, "update-index", "--add", "--cacheinfo", "100644", oid, path, index=index)
+  tree = git(root, "write-tree", index=index).decode().strip()
+  commit = git(root, "commit-tree", tree, "-p", parent, "-m", subject).decode().strip()
+  source(root, parent)
+  try:
+    git(root, "-c", "push.followTags=false", "-c", "remote.origin.mirror=false", "push",
+        "--force-with-lease=refs/heads/main:" + parent, "origin", commit + ":refs/heads/main")
+  except CommandFailed:
+    pass  # The server may have accepted the commit before the response was lost.
+  require(git(root, "ls-remote", "origin", "refs/heads/main").decode().split() == [commit, "refs/heads/main"],
+          "Source push not confirmed; inspect origin/main before retry")
+  source(root, parent, remote=False)
+  git(root, "merge", "--ff-only", "--no-overwrite-ignore", commit)
+  return source(root, commit)
+
+
+def prepare_release(root, work, head):
+  config = settings(root)
+  state = document(Path(work) / "inventory.json")
+  require(not state["release"] and not state["object"], "Version already has publication evidence")
+  current = config["version"]
+  next_minor(current)  # Refuse an impossible bump before publishing.
+  require(git(root, "rev-parse", "--is-shallow-repository").strip() == b"false", "Full release history required")
+  previous = state.get("previous_commit")
+  if previous:
+    git(root, "merge-base", "--is-ancestor", previous, head)
+  head_subject = git(root, "log", "-1", "--format=%s", head).decode().rstrip("\n")
+  if head_subject == "Start development of " + current:
+    require(previous and git(root, "rev-list", "--parents", "-1", head).decode().split() == [head, previous]
+            and git(root, "diff", "--name-only", previous, head) == b"VERSION\n"
+            and current == next_minor(state["previous"][1:])
+            and blob(root, previous, "VERSION").decode().strip() == state["previous"][1:],
+            "Version bump does not match previous publication")
+    return "unchanged"
+  path = f"docs/releases/{current}.md"
+  subject = "Prepare release v" + current
+  prepared = config["notes"] == path and head_subject == subject
+  history_tip = git(root, "rev-parse", head + "^").decode().strip() if prepared else head
+  history = previous + ".." + history_tip if previous else history_tip
+  entries = git(root, "log", "--reverse", "--topo-order", "--no-show-signature", "--no-notes",
+                "--no-decorate", "--no-color", "--encoding=UTF-8", "--format=%H %s", history,
+                limit=ANNOTATION_LIMIT).decode().splitlines()
+  require(entries, "No commits since previous release")
+  commits = (entry.partition(" ") for entry in entries)
+  text = f"# Release v{current}\n\n" + "".join(f"{commit[:7]}: {subject}\n" for commit, _, subject in commits)
+  content = text.encode()
+  require(len(content) <= ANNOTATION_LIMIT and "\x00" not in text, "Generated notes exceed release limits")
+  if prepared:
+    require(blob(root, head, path) == content, "Prepared release notes differ from history")
+    return head
+  target = Path(root) / path
+  require(not any(p.is_symlink() for p in (target, target.parent, target.parent.parent)) and not target.exists(),
+          "Generated notes path already exists or is a symlink")
+  raw = document(Path(root) / "scripts/release.json", ANNOTATION_LIMIT)
+  raw["notes"] = path
+  files = {path: content, "scripts/release.json": (json.dumps(raw, indent=2) + "\n").encode()}
+  return push_metadata(root, work, head, files, subject)
 
 
 def base_identity(root, commit, config):
@@ -856,6 +707,36 @@ def snapshot(root, commit, destination):
   archive_path.unlink()
 
 
+def locked(root, script):
+  advice = "Inspect or wait for the active checkout lock owner; check checkout permissions and filesystem lock support. Do not delete or bypass the lock."
+  try:
+    fd = os.open(Path(root) / ".template-operation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+  except OSError:
+    raise SetupRefusal("checkout locking", "Cannot open checkout lock", "Check checkout access, permissions, and a regular non-symlink lock file. Do not delete or bypass an active lock.") from None
+  try:
+    try:
+      fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+      raise SetupRefusal("checkout locking", "Checkout lock is held", advice) from None
+    except OSError:
+      raise SetupRefusal("checkout locking", "Cannot acquire checkout lock", advice) from None
+    environment = os.environ | {"RELEASE_LOCK_FD": str(fd)}
+    try:
+      child = subprocess.Popen(["bash", script], env=environment, pass_fds=(fd,), start_new_session=True)
+    except OSError:
+      raise SetupRefusal("locked child startup", "Cannot start locked release process", "Check Bash availability, process resources, and checkout access; retry only after the setup problem is resolved.") from None
+    def forward(number, _frame):
+      try:
+        os.killpg(child.pid, number)
+      except ProcessLookupError:
+        pass
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    return child.wait()
+  finally:
+    os.close(fd)
+
+
 def dispatch(args):
   action, *args = args
   if action == "settings":
@@ -867,16 +748,15 @@ def dispatch(args):
     print("" if value is None else value if isinstance(value, str) else canonical(value).decode())
   elif action == "source":
     print(source(args[0], args[1] if len(args) > 1 else None))
-  elif action == "source-local":
-    print(source(args[0], remote=False, settings_output=args[1]))
-  elif action == "source-check":
-    source(args[0], args[1], remote=False)
+  elif action == "prepare-release":
+    print(prepare_release(*args))
+  elif action == "advance-version":
+    root, work, commit, current = args
+    require(settings(root)["version"] == current, "Version changed before bump")
+    following = next_minor(current)
+    push_metadata(root, work, commit, {"VERSION": (following + "\n").encode()}, "Start development of " + following)
   elif action == "auth":
     auth(*args)
-  elif action == "docker-prepare":
-    docker_prepare(*args)
-  elif action == "docker-check":
-    docker_check(*args)
   elif action == "run":
     limit, seconds, output, *arguments = args
     Path(output).write_bytes(command(arguments, int(limit), float(seconds)))
@@ -891,36 +771,33 @@ def dispatch(args):
     print(status)
   elif action == "image":
     root, work, reference, commit, *missing = args
-    print(image(work, document(Path(work) / "settings.json"), reference, commit, bool(missing)))
+    print(image(work, settings(root), reference, commit, bool(missing)))
   elif action == "resolve":
     root, work, reference = args
-    config = document(Path(work) / "settings.json")
+    config = settings(root)
     result = registry(work, config["gitea"], config["image"], "manifests", reference, True)
     print(result[0] if result else "")
   elif action == "inventory":
     root, work, output = args
-    write(output, inventory(root, work, document(Path(work) / "settings.json")))
-  elif action in ("package-start", "package-check"):
-    work, mode = args
-    package_check(work, document(Path(work) / "settings.json"), mode, initial=action == "package-start")
-  elif action == "package-ensure":
-    root, work, commit = args
-    ensure_package(root, work, commit, document(Path(work) / "settings.json"))
+    write(output, inventory(root, work, settings(root)))
+  elif action in ("package-check", "package-ensure"):
+    root, work = args
+    package_association(work, settings(root), ensure=action == "package-ensure")
   elif action == "make-tag":
     root, commit, reference, predecessor, output = args
     require(digest(reference) and (not predecessor or digest(predecessor)), "Invalid image digest")
-    value = base_identity(root, commit, settings(root, commit)) | {"digest": reference, "predecessor": predecessor or None}
+    value = base_identity(root, commit, settings(root)) | {"digest": reference, "predecessor": predecessor or None}
     write(output, value)
     print(create_tag(root, value))
   elif action == "inspect-tag":
     root, commit, oid, output = args
-    write(output, inspect_tag(root, commit, oid, settings(root, commit)))
+    write(output, inspect_tag(root, commit, oid, settings(root)))
   elif action == "release-check":
     root, commit, record = args
-    release_check(document(record), root, commit, settings(root, commit))
+    release_check(document(record), root, commit, settings(root))
   elif action == "payload":
     root, commit, output = args
-    config = settings(root, commit)
+    config = settings(root)
     write(output, {"tag_name": config["tag"], "target_commitish": commit, "name": config["tag"],
                    "body": notes(root, commit, config), "draft": False, "prerelease": False})
   elif action == "snapshot":
@@ -928,27 +805,20 @@ def dispatch(args):
   elif action == "metadata":
     require(document(args[0]).get("containerimage.digest") == args[1], "Build metadata differs")
   elif action == "platforms":
-    matches = re.findall(r"^\s*Platforms:\s*(.+)$", read(args[0]).decode(), re.MULTILINE)
-    advertised = {value.strip().rstrip("*") for line in matches for value in line.split(",")}
-    require(set(PLATFORMS) <= advertised, "Builder must advertise linux/amd64 and linux/arm64")
+    inspection = read(args[0]).decode()
+    require(not re.search(r"^[ \t]*Error:", inspection, re.MULTILINE), "Builder inspection reported an error")
+    lines = re.findall(r"^[ \t]*Platforms:[ \t]*(.*)$", inspection, re.MULTILINE)
+    require(lines, "Builder did not report platforms")
+    advertised = set()
+    for line in lines:
+      for token in line.split(","):
+        # Buildx can mark manual platforms (*) and summarize variants (+N).
+        match = re.fullmatch(r"([a-z0-9_.-]+/[a-z0-9_.-]+(?:/[a-z0-9_.-]+)?)\*?(?: \(\+\d+\))?", token.strip())
+        require(match, "Invalid builder platform advertisement")
+        advertised.add(match[1])
+    print("ready" if set(PLATFORMS) <= advertised else "missing")
   elif action == "locked":
-    root, script = args
-    path = Path(root) / ".template-operation.lock"
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-      fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-      environment = os.environ | {"RELEASE_LOCK_FD": str(fd)}
-      child = subprocess.Popen(["bash", script], env=environment, pass_fds=(fd,), start_new_session=True)
-      def forward(number, _frame):
-        try:
-          os.killpg(child.pid, number)
-        except ProcessLookupError:
-          pass
-      signal.signal(signal.SIGTERM, forward)
-      signal.signal(signal.SIGINT, forward)
-      return child.wait()
-    finally:
-      os.close(fd)
+    return locked(*args)
   elif action == "lock-check":
     fd = int(os.environ["RELEASE_LOCK_FD"])
     path = Path(args[0]) / ".template-operation.lock"
@@ -968,6 +838,11 @@ if __name__ == "__main__":
   try:
     require(sys.version_info >= (3, 11), "Python 3.11 or later is required")
     sys.exit(dispatch(sys.argv[1:]))
+  except SetupRefusal as exc:
+    print("Release stopped (" + exc.phase + "): " + str(exc), file=sys.stderr)
+    print("Next: " + exc.advice, file=sys.stderr)
+    print("No publication writes were sent by this invocation; existing remote state may still need inspection. Follow docs/bash-publication.md#retry-states before retrying.", file=sys.stderr)
+    sys.exit(1)
   except (Refusal, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError, subprocess.SubprocessError) as exc:
     # Never relay raw remote bodies, command stderr, config values, or credential paths.
     print("Release stopped: " + (str(exc) if isinstance(exc, Refusal) else "Invalid or unavailable input"), file=sys.stderr)

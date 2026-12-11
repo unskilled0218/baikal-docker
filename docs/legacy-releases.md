@@ -3,7 +3,7 @@
 - [Legacy release archives](#legacy-release-archives)
   - [Load an existing archive](#load-an-existing-archive)
 
-Only existing releases from the retired workflow provide image archives and `.sha256` attachments. New releases do not. The old publishing CLI, re-release prompts, and automatic package association are removed; old tags/releases and existing local `dist/` artifacts are not modified or migrated. Historical transaction tooling requires its original preserved checkout, not the current command.
+Only existing releases from the retired workflow provide image archives and `.sha256` attachments. New releases do not. The old publishing CLI and re-release prompts are removed; old tags/releases and existing local `dist/` artifacts are not modified or migrated. Historical transaction tooling requires its original preserved checkout, not the current command.
 
 ## Load an existing archive
 

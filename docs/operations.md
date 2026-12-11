@@ -53,7 +53,7 @@ or calendar/contact data.
 
 ## Updates
 
-To update the deployed image, explicitly select the desired immutable `git.lan/dev/baikal-docker@sha256:<digest>` in `docker-compose.yml`, then pull and restart. Obtain the verified digest from the publication summary or the version's annotated Git tag. New releases do not create versioned registry aliases. The existing default remains `v0.2.0`; do not replace it with mutable `latest` unless automatic alias movement is intended.
+To update the deployed image, explicitly select the desired immutable `git.lan/dev/baikal-docker@sha256:<digest>` in `docker-compose.yml`, then pull and restart. Obtain the verified digest from the publication summary or the release's plain image tag. Git tags keep the `v` prefix; image tags do not. The existing default remains `v0.2.0`; do not replace it with mutable `latest` unless automatic alias movement is intended.
 
 ```sh
 docker compose pull baikal
@@ -62,7 +62,7 @@ docker compose up -d --no-build
 
 Back up before upgrading Baïkal. After deploying a newer image, open `/admin/` and complete any requested database migration. Updates are explicit rather than automatic.
 
-For maintainers building a new release, update the `BAIKAL_VERSION` and `BAIKAL_SHA256` Dockerfile defaults using the version and release-asset digest from the [official releases](https://github.com/sabre-io/Baikal/releases). Build locally with `docker build --pull --tag baikal-local:check .`; do not overwrite the deployed version/digest alias with a development build. Follow [build and release](release.md) for publication. Root `VERSION` identifies the project release separately from the bundled Baïkal version. Release commands never start the application or mount production data.
+For maintainers building a new release, update the `BAIKAL_VERSION` and `BAIKAL_SHA256` Dockerfile defaults using the version and release-asset digest from the [official releases](https://github.com/sabre-io/Baikal/releases). Build locally with `docker build --pull --tag baikal-local:check .`; do not overwrite the deployed version/digest alias with a development build. Follow [build and release](release.md) for publication. Root `VERSION` is the next project release to publish and is advanced automatically after publication; it is separate from the bundled Baïkal version. Release commands never start the application or mount production data.
 
 ## Logs and status
 

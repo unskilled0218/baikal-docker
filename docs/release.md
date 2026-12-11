@@ -1,36 +1,32 @@
 # Build and release
 
 - [Build and release](#build-and-release)
-  - [Maintainer workflow](#maintainer-workflow)
+  - [Workflow](#workflow)
   - [Pull a package](#pull-a-package)
   - [More detail](#more-detail)
 
-## Maintainer workflow
+## Workflow
 
-Version 0.4.0 adds default [package association](package-association.md) to the Bash release workflow while retaining committed-input identity and Docker adapter verification. Read [configuration and trust](release-configuration.md) and [publication/recovery](release-publication.md) before running it. Update root `VERSION`, the settings' notes path, and committed versioned notes together. Run checks and push a clean `main` separately.
+Version 0.6.0 adopts the schema-2 release process: publication generates release notes from commit subjects, pushes a preparation commit and then the next-minor `VERSION` bump to `main`. Only the maintainer changes the major version. Read [configuration and credentials](bash-configuration.md) and the [release checklist](release-process.md) before running it.
 
 ```sh
 ./scripts/release.sh --validate
 ./scripts/release.sh
 ```
 
-The second command publishes real Git/image/release changes. It builds one AMD64/ARM64 image from committed source, ensures its configured repository association before Git tag publication, records immutable identity in an annotated version tag, promotes that digest to `latest`, and creates a notes-only release. An already-correct association is unchanged; a foreign association stops publication. It does not publish archives, create versioned registry aliases, deploy Baïkal, or repair ambiguous partial states.
+Validation checks local settings, version, paths, and notes without credentials, Docker, state, or network access. No arguments publishes real Git/image/release changes: it builds or reuses both platforms, pushes the image, creates the notes-only release, verifies package association, and advances `VERSION`. It does not deploy Baïkal. A full clone and permission to push metadata to `main` are required.
+
+The first schema-2 publication will write `docs/releases/<version>.md` and refuse a pre-existing file at that path. Review commit subjects before publication because they become public release notes. Older published tags keep the same annotation format and remain inspectable, but changed scripts do not adopt old publications.
 
 ## Pull a package
 
-For private images, use a package-read token and the intended account:
-
-```sh
-cat "$HOME/.config/git/token" | docker login git.lan --username <your-login> --password-stdin
-docker pull git.lan/dev/baikal-docker@sha256:<published-digest>
-```
-
-The index selects the host architecture automatically; add `--platform linux/arm64` to select ARM64 explicitly. Obtain the digest from the verified publication summary or annotated version tag. After a backup, explicitly update the Compose image to this digest, then pull and restart as described in [operations](operations.md#updates). `latest` is mutable and not an immutable deployment pin. The current Compose default deliberately remains the existing `v0.2.0` image.
+For private images, use a package-read token and the intended account. See [image usage](image-usage.md#authenticate-and-run) for login, pull, and immutable digest selection. The default Compose deployment stays on the existing `v0.2.0` image until an operator explicitly selects another tag or digest.
 
 ## More detail
 
-- [Configuration](release-configuration.md): settings, token migration, native plugin discovery, tools, and supported transport boundaries.
-- [Publication and recovery](release-publication.md): sequence, retry states, upstream pin, limitations, and local changes.
-- [Package association](package-association.md): default linking, no-write verification, foreign-association refusal, and uncertain outcomes.
-- [Verification](verification.md): checks, safeguard migration map, and evidence boundaries.
-- [Legacy archives](legacy-releases.md): load instructions for existing historical attachments only.
+- [Configuration and credentials](bash-configuration.md): settings, schema, token, tools, and Docker trust.
+- [Release process](release-process.md): checklist, platform readiness, publication, recovery, and troubleshooting.
+- [Publication and recovery](bash-publication.md): sequence, retry states, package association, and limits.
+- [Platform preparation](platform-preparation.md): emulation installation and runtime checks.
+- [Image usage](image-usage.md): authentication, platforms, and immutable references.
+- [Verification](verification.md): local checks, coverage, and evidence boundaries.

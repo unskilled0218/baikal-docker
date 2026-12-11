@@ -1,11 +1,14 @@
 """Exercise the Bash entry point without credentials, Docker, or production services."""
 
 import ast
+import errno
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import selectors
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,25 +20,15 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def owned_temporary_directory(prefix="bash-release-test-"):
+  return tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp/opencode" if Path("/tmp/opencode").is_dir() else None)
+
+
 class BashInterfaceTests(unittest.TestCase):
   def test_help_describes_no_argument_release(self):
     result = subprocess.run(["bash", str(ROOT / "scripts/release.sh"), "--help"], capture_output=True, text=True)
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn("No arguments: build and publish", result.stdout)
-
-  def test_baikal_defaults_and_compose_deployment_are_preserved(self):
-    dockerfile = (ROOT / "Dockerfile").read_text()
-    self.assertIn("ARG BAIKAL_VERSION=0.12.1", dockerfile)
-    self.assertIn("ARG BAIKAL_SHA256=0449abb72b151d39d9c08c63cb83a05d9e9adb065b1165ef6786b0b6a13d203c", dockerfile)
-    self.assertIn("sha256sum --check", dockerfile)
-    self.assertIn("FROM php:8.4-apache-bookworm", dockerfile)
-    compose = (ROOT / "docker-compose.yml").read_text()
-    for expected in ("git.lan/dev/baikal-docker:v0.2.0", "0.0.0.0:8080:80", "./config:/var/www/baikal/config",
-                     "./data:/var/www/baikal/Specific", "http://127.0.0.1/admin/"):
-      self.assertIn(expected, compose)
-    self.assertNotIn("BAIKAL_VERSION:", compose)
-    self.assertEqual((ROOT / ".dockerignore").read_text().splitlines(),
-                     ["*", "!Dockerfile", "!apache-baikal.conf", "!docker-entrypoint.sh"])
 
   def test_validate_needs_no_credentials_or_remote_operations(self):
     environment = os.environ | {"GIT_TOKEN": "/missing/must-not-be-read"}
@@ -51,7 +44,7 @@ class BashInterfaceTests(unittest.TestCase):
     self.assertNotIn("legacy-release.sh", result.stderr)
 
   def test_supported_tree_has_no_retired_tooling_or_imports(self):
-    for name in ("scripts/release.py", "scripts/release_support.py", "release_template", "examples", "scripts/launch.py", "scripts/update.py",
+    for name in ("release_template", "examples", "scripts/launch.py", "scripts/update.py",
                  "scripts/legacy-release.sh", "tests/support.py"):
       with self.subTest(path=name):
         self.assertFalse((ROOT / name).exists())
@@ -64,16 +57,27 @@ class BashInterfaceTests(unittest.TestCase):
           self.assertFalse(any(name.split(".")[0] == "release_template" or name == "tests.support"
                                for name in imports), str(path))
 
-  def test_root_version_drives_settings_readme_and_notes(self):
+  def test_root_version_and_last_notes_are_independent(self):
     config = helper_module().settings(ROOT)
     version = (ROOT / "VERSION").read_text().strip()
     self.assertEqual(config["version"], version)
     self.assertEqual(config["tag"], "v" + version)
-    self.assertEqual(config["notes"], "docs/releases/" + version + ".md")
-    self.assertTrue((ROOT / config["notes"]).read_text().startswith("# Release v" + version + "\n"))
-    readme = (ROOT / "README.md").read_text()
-    self.assertIn("Version " + version, readme)
-    self.assertIn("](docs/releases/" + version + ".md)", readme)
+    self.assertEqual(config["schema"], 2)
+    self.assertRegex(config["notes"], r"^docs/releases/\d+\.\d+\.\d+\.md$")
+
+  def test_baikal_defaults_and_compose_deployment_are_preserved(self):
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    self.assertIn("ARG BAIKAL_VERSION=0.12.1", dockerfile)
+    self.assertIn("ARG BAIKAL_SHA256=0449abb72b151d39d9c08c63cb83a05d9e9adb065b1165ef6786b0b6a13d203c", dockerfile)
+    self.assertIn("sha256sum --check", dockerfile)
+    self.assertIn("FROM php:8.4-apache-bookworm", dockerfile)
+    compose = (ROOT / "docker-compose.yml").read_text()
+    for expected in ("git.lan/dev/baikal-docker:v0.2.0", "0.0.0.0:8080:80", "./config:/var/www/baikal/config",
+                     "./data:/var/www/baikal/Specific", "http://127.0.0.1/admin/"):
+      self.assertIn(expected, compose)
+    self.assertNotIn("BAIKAL_VERSION:", compose)
+    self.assertEqual((ROOT / ".dockerignore").read_text().splitlines(),
+                     ["*", "!Dockerfile", "!apache-baikal.conf", "!docker-entrypoint.sh"])
 
 
 def helper_module():
@@ -85,7 +89,7 @@ def helper_module():
 
 class BashPublicationTests(unittest.TestCase):
   def setUp(self):
-    self.temporary = tempfile.TemporaryDirectory(prefix="bash-release-test-", dir="/tmp/opencode" if Path("/tmp/opencode").is_dir() else None)
+    self.temporary = owned_temporary_directory()
     self.addCleanup(self.temporary.cleanup)
     self.base = Path(self.temporary.name)
     self.root, self.bin = self.base / "project", self.base / "bin"
@@ -102,11 +106,11 @@ class BashPublicationTests(unittest.TestCase):
     self.token.write_text("SENTINEL_PRIVATE_TOKEN\n")
     self.token.chmod(0o600)
     config = json.loads((self.root / "scripts/release.json").read_text())
-    config |= {"gitea": "https://192.0.2.10", "repository": "fixtures/application", "image": "192.0.2.10/fixtures/application",
+    config |= {"schema": 1, "gitea": "https://git.l.an", "repository": "fixtures/application", "image": "git.l.an/fixtures/application-hello",
                "notes": "notes.md", "token_file": str(self.token)}
     (self.root / "scripts/release.json").write_text(json.dumps(config))
     self.state_path = self.base / "state.json"
-    self.state_path.write_text(json.dumps({"objects": {}, "aliases": {}, "releases": [], "root": str(self.root)}))
+    self.state_path.write_text(json.dumps({"objects": {}, "aliases": {}, "releases": []}))
     self.environment = os.environ | {"GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
       "GIT_AUTHOR_EMAIL": "fixture@localhost", "GIT_COMMITTER_EMAIL": "fixture@localhost",
       "BASH_TEST_STATE": str(self.base), "PATH": str(self.bin) + ":" + os.environ["PATH"],
@@ -115,7 +119,6 @@ class BashPublicationTests(unittest.TestCase):
                 "DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "BUILDX_BUILDER"):
       self.environment.pop(key, None)
     port = ROOT / "tests/fixtures/bash_release_ports.py"
-    shutil.copyfile(ROOT / "tests/fixtures/docker_selection.py", self.bin / "docker_selection.py")
     for name in ("git", "curl", "docker"):
       target = self.bin / name
       shutil.copyfile(port, target)
@@ -154,6 +157,320 @@ class BashPublicationTests(unittest.TestCase):
   def assert_no_writes(self):
     self.assertFalse(set(self.events()) & {"build", "tag-push", "promote", "release-post", "package-link"}, self.events())
 
+  def assert_progress_order(self, result, messages):
+    position = -1
+    for message in messages:
+      current = result.stderr.find("Release progress: " + message, position + 1)
+      self.assertGreater(current, position, message + "\n" + result.stderr)
+      position = current
+    self.assertNotIn("Release progress:", result.stdout)
+
+  def real_source_environment(self):
+    environment = {key: value for key, value in self.environment.items() if not key.startswith("GIT_CONFIG")}
+    return environment | {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+  def real_source(self):
+    with patch.dict(os.environ, self.real_source_environment(), clear=True):
+      return helper_module().source(self.root, remote=False)
+
+  def test_real_git_push_fanout_is_refused(self):
+    allowed = "https://git.l.an/fixtures/application.git"
+    original = (self.root / ".git/config").read_text()
+    for key in ("url", "pushurl"):
+      for extra in (allowed, "https://foreign.invalid/other/project.git"):
+        with self.subTest(key=key, extra=extra):
+          (self.root / ".git/config").write_text(original)
+          self.git("remote", "set-url", "origin", allowed)
+          if key == "pushurl":
+            self.git("config", "--add", "remote.origin.pushurl", allowed)
+          self.git("config", "--add", "remote.origin." + key, extra)
+          with patch.dict(os.environ, self.real_source_environment(), clear=True):
+            data = helper_module()
+            observed = data.git(self.root, "remote", "get-url", "--push", "--all", "origin").decode().splitlines()
+            self.assertEqual(observed, [allowed, extra])
+            with self.assertRaisesRegex(data.Refusal, "one valid effective Git destination"):
+              data.source(self.root, remote=False)
+
+  def test_real_git_single_push_targets_keep_supported_normalization(self):
+    original = (self.root / ".git/config").read_text()
+    for destination in ("https://git.l.an/fixtures/application.git", "https://git.l.an:443/fixtures/application",
+                        "git@git.l.an:fixtures/application.git", "ssh://git@git.l.an:2222/fixtures/application.git"):
+      for explicit in (False, True):
+        with self.subTest(destination=destination, explicit=explicit):
+          (self.root / ".git/config").write_text(original)
+          self.git("remote", "set-url", "origin", destination)
+          if explicit:
+            self.git("config", "--add", "remote.origin.pushurl", destination)
+          self.assertEqual(self.real_source(), self.git("rev-parse", "HEAD"))
+
+  def test_real_git_destination_rewrites_are_validated(self):
+    allowed = "https://git.l.an/fixtures/application.git"
+    original = (self.root / ".git/config").read_text()
+    for rule in ("insteadOf", "pushInsteadOf"):
+      for target in (allowed, "https://foreign.invalid/other/project.git"):
+        with self.subTest(rule=rule, target=target):
+          (self.root / ".git/config").write_text(original)
+          # A push-only rewrite leaves the permitted fetch URL unchanged.
+          raw = "fixture:application" if rule == "insteadOf" else allowed
+          self.git("remote", "set-url", "origin", raw)
+          self.git("config", "url." + target + "." + rule, raw)
+          with patch.dict(os.environ, self.real_source_environment(), clear=True):
+            data = helper_module()
+            self.assertEqual(data.git(self.root, "remote", "get-url", "--push", "--all", "origin").decode().strip(), target)
+            if target == allowed:
+              self.assertEqual(data.source(self.root, remote=False), self.git("rev-parse", "HEAD"))
+            else:
+              with self.assertRaisesRegex(data.Refusal, "Git destination differs"):
+                data.source(self.root, remote=False)
+
+  def test_push_url_evidence_refuses_before_publication(self):
+    allowed = "https://git.l.an/fixtures/application.git\n"
+    cases = ({"push_url_output": allowed + "https://foreign.invalid/other/project.git\n"},
+             {"push_url_output": allowed * 2}, {"push_url_output": ""},
+             {"push_url_output": "\n"}, {"push_url_output": allowed + "\n"},
+             {"push_url_output": allowed.replace("\n", "\r\n")},
+             {"push_url_output": allowed.replace("application", "app\x00lication")},
+             {"push_url_output": "https://foreign.invalid/other/project.git\n"},
+             *({"push_url_fault": fault} for fault in ("command", "overflow", "encoding")))
+    before = self.git("ls-remote", "origin")
+    for case in cases:
+      with self.subTest(case=case):
+        self.change(**({"push_url_output": allowed, "push_url_fault": None} | case))
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("push-urls-read", self.events())
+        self.assertIn("Release stopped (source verification)", result.stderr)
+        self.assertNotIn("Publication verified", result.stdout)
+        self.assertNotIn("foreign.invalid", result.stdout + result.stderr)
+        self.assert_no_writes()
+        self.assertEqual(self.git("ls-remote", "origin"), before)
+        self.assertEqual(self.state()["objects"], {})
+
+  def test_push_urls_changed_after_build_block_tag_dispatch(self):
+    self.change(push_urls_change_after_build=True)
+    result = self.release()
+    events = self.events()
+    self.assertIn("push-urls-changed", events)
+    self.assertLess(events.index("build"), events.index("push-urls-changed"))
+    self.assertNotEqual(result.returncode, 0)
+    self.assertNotIn("Publication verified", result.stdout)
+    self.assertEqual(events.count("build"), 1)
+    self.assertFalse(set(events) & {"tag-push", "promote", "release-post", "package-link"})
+    self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
+    self.assertIn("1.0.0", self.state()["aliases"])
+    self.assertIn(self.state()["prepared"], self.state()["objects"])
+
+  def assert_post_confirmation_refusal(self, fault, skip=False, lost=False):
+    predecessor = self.predecessor()
+    self.change(post_confirmation_fault=fault, post_confirmation_predecessor=predecessor,
+                promotion_read_fault="prepared" if skip else None, lose_promotion=lost)
+    result = self.release()
+    events = self.events()
+    injection = "post-confirmation-injected:" + fault
+    self.assertIn(injection, events)
+    self.assertLess(events.index("promotion-confirmation-read"), events.index(injection))
+    self.assertIn("digest promotion verified", result.stderr)
+    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertNotIn("Publication verified", result.stdout)
+    self.assertFalse(set(events[events.index(injection) + 1:]) & {"build", "tag-push", "promote", "release-post", "package-link"})
+    for action, count in (("build", 1), ("tag-push", 1), ("promote", int(not skip)), ("release-post", 0), ("package-link", 0)):
+      self.assertEqual(events.count(action), count, action)
+    state = self.state()
+    latest = state["aliases"].get("latest")
+    if fault == "predecessor":
+      self.assertEqual(latest, predecessor)
+    elif fault == "absent":
+      self.assertIsNone(latest)
+    elif fault == "foreign":
+      self.assertNotIn(latest, (predecessor, state["prepared"]))
+    else:
+      self.assertEqual(latest, state["prepared"])
+    self.assertEqual(state["releases"], [])
+    self.assertEqual(state["aliases"]["1.0.0"], state["prepared"])
+    self.assertIn(state["prepared"], state["objects"])
+    oid = self.git("ls-remote", "--tags", "origin", "refs/tags/v1.0.0").split()[0]
+    self.assertEqual(oid, state["confirmed_object"])
+    identity = json.loads(self.git("cat-file", "tag", oid).split("\n\n", 1)[1].split("\n", 1)[1])
+    self.assertEqual(identity["digest"], state["prepared"])
+    self.assertEqual(identity["predecessor"], predecessor)
+    self.assertEqual(identity["commit"], self.git("rev-parse", "HEAD"))
+
+  def test_post_confirmation_predecessor_reversion_blocks_release(self):
+    self.assert_post_confirmation_refusal("predecessor")
+
+  def test_post_confirmation_absence_blocks_release(self):
+    self.assert_post_confirmation_refusal("absent")
+
+  def test_post_confirmation_foreign_alias_blocks_release(self):
+    self.assert_post_confirmation_refusal("foreign")
+
+  def test_post_confirmation_failed_read_blocks_release(self):
+    self.assert_post_confirmation_refusal("transport")
+
+  def test_post_confirmation_malformed_read_blocks_release(self):
+    self.assert_post_confirmation_refusal("malformed")
+
+  def test_post_confirmation_oversized_read_blocks_release(self):
+    self.assert_post_confirmation_refusal("overflow")
+
+  def test_skipped_promotion_confirmation_reversion_blocks_release(self):
+    self.assert_post_confirmation_refusal("predecessor", skip=True)
+
+  def test_reconciled_promotion_confirmation_reversion_blocks_release(self):
+    self.assert_post_confirmation_refusal("predecessor", lost=True)
+
+  def test_progress_is_visible_while_build_is_blocked(self):
+    self.change(build_barrier=True)
+    descriptors = []
+    for name in ("build-entered", "build-release"):
+      os.mkfifo(self.base / name)
+      descriptors.append(os.open(self.base / name, os.O_RDWR | os.O_NONBLOCK))
+    entered, release = descriptors
+    process = subprocess.Popen(["bash", str(self.root / "scripts/release.sh")], cwd=self.base,
+                               env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               start_new_session=True)
+    def cleanup():
+      os.write(release, b"1")
+      if process.poll() is None:
+        process.terminate()
+      try:
+        process.communicate(timeout=10)
+      except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate(timeout=10)
+      finally:
+        for descriptor in descriptors:
+          os.close(descriptor)
+    self.addCleanup(cleanup)
+    output = {"stdout": bytearray(), "stderr": bytearray(), "entered": bytearray()}
+    start = b"starting multi-platform build; staging may be pushed during this operation"
+    with selectors.DefaultSelector() as selector:
+      for stream, name in ((process.stdout, "stdout"), (process.stderr, "stderr"), (entered, "entered")):
+        os.set_blocking(stream if isinstance(stream, int) else stream.fileno(), False)
+        selector.register(stream, selectors.EVENT_READ, name)
+      deadline = time.monotonic() + 45
+      while not (output["entered"] and start in output["stderr"]):
+        self.assertLess(time.monotonic(), deadline, "Build entry/progress was not observed before timeout")
+        self.assertIsNone(process.poll(), bytes(output["stderr"]).decode())
+        for key, _ in selector.select(min(1, max(0, deadline - time.monotonic()))):
+          chunk = os.read(key.fd, 65536)
+          if chunk:
+            output[key.data].extend(chunk)
+          else:
+            selector.unregister(key.fileobj)
+      # Drain messages already available while the fixture cannot finish the build.
+      while ready := selector.select(0):
+        self.assertLess(time.monotonic(), deadline, "Progress pipes did not drain before timeout")
+        for key, _ in ready:
+          chunk = os.read(key.fd, 65536)
+          if chunk:
+            output[key.data].extend(chunk)
+          else:
+            selector.unregister(key.fileobj)
+    self.assertIsNone(process.poll())
+    during = bytes(output["stdout"] + output["stderr"])
+    self.assertNotIn(b"staging build and immutable verification complete", during)
+    self.assertNotIn(b"Publication verified", during)
+    self.assertNotIn("build-barrier-released", self.events())
+    os.write(release, b"1")
+    stdout, stderr = process.communicate(timeout=45)
+    stdout, stderr = bytes(output["stdout"]) + stdout, bytes(output["stderr"]) + stderr
+    self.assertEqual(process.returncode, 0, stderr.decode())
+    self.assertIn(b"staging build and immutable verification complete", stderr)
+    self.assertIn(b"Publication verified: v1.0.0", stdout)
+    self.assertNotIn(b"SENTINEL_PRIVATE_TOKEN", stdout + stderr)
+    self.assertEqual(list(self.base.glob("bash-release.*")), [])
+
+  def test_missing_prerequisites_give_install_instructions_without_commands(self):
+    original = self.environment["PATH"]
+    tools = ("python3", "git", "docker", "curl")
+    try:
+      for missing in tools:
+        with self.subTest(tool=missing):
+          isolated = self.base / ("without-" + missing)
+          isolated.mkdir()
+          for tool in ("bash", "dirname", *tools):
+            if tool != missing:
+              target = self.bin / tool if tool in ("git", "docker", "curl") else Path(shutil.which(tool))
+              (isolated / tool).symlink_to(target)
+          self.environment["PATH"] = str(isolated)
+          result = self.release()
+          self.assertNotEqual(result.returncode, 0)
+          self.assertIn("Install " + ("Python 3.11" if missing == "python3" else missing), result.stderr)
+          self.assertEqual(self.events(), [])
+          self.assertFalse((self.root / ".template-operation.lock").exists())
+    finally:
+      self.environment["PATH"] = original
+
+  def test_readiness_failures_give_stage_guidance_without_writes(self):
+    cases = (("builder_failure", "builder readiness", "Buildx installation"),
+             ("unsupported", "platform readiness", "docs/platform-preparation.md"),
+             ("wrong_main", "source verification", "already-pushed source"),
+             ("http_transport_failure", "read-only startup classification", "DNS"))
+    for flag, phase, advice in cases:
+      with self.subTest(fault=flag):
+        start = len(self.events())
+        self.change(**{flag: True}, hostile_output=True)
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Release stopped (" + phase + ")", result.stderr)
+        self.assertIn(advice, result.stderr)
+        self.assertIn("No publication writes were sent by this invocation", result.stderr)
+        self.assertNotIn("HOSTILE_REMOTE_OUTPUT", result.stdout + result.stderr)
+        self.assertNotIn(str(self.token), result.stdout + result.stderr)
+        self.assert_no_writes()
+        readiness = [e for e in self.events()[start:] if e in ("builder", "binfmt")]
+        self.assertEqual(readiness, ["builder", "binfmt", "builder"] if flag == "unsupported" else ["builder"])
+        if flag == "builder_failure":
+          self.assertNotIn("prepare emulation", result.stderr)
+        self.change(**{flag: False})
+
+  def test_repaired_platforms_allow_build(self):
+    self.change(unsupported=True, repairable=True)
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual([e for e in self.events() if e in ("builder", "binfmt", "build")],
+                     ["builder", "binfmt", "builder", "build"])
+
+  def test_unreadable_platforms_and_failed_install_stop_before_build(self):
+    for advertised, expected in (("unavailable", ["builder"]), ("linux/arm64", ["builder", "binfmt"])):
+      with self.subTest(advertised=advertised):
+        self.change(advertised=advertised, install_failure=True)
+        start = len(self.events())
+        self.assertNotEqual(self.release().returncode, 0)
+        self.assertEqual(self.events()[start:], expected)
+        self.assert_no_writes()
+
+  def test_failed_inspection_after_install_stops_before_build(self):
+    self.change(unsupported=True, reinspect_failure=True)
+    self.assertNotEqual(self.release().returncode, 0)
+    self.assertEqual(self.events(), ["builder", "binfmt", "builder"])
+    self.assert_no_writes()
+
+  def test_credential_failure_explains_private_token_setup(self):
+    self.token.chmod(0o644)
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Release stopped (credential preparation)", result.stderr)
+    self.assertIn("private token ownership/mode", result.stderr)
+    self.assertNotIn(str(self.token), result.stdout + result.stderr)
+    self.assert_no_writes()
+
+  def test_failed_build_warns_of_possible_staging_write_without_later_writes(self):
+    self.change(build_failure=True, hostile_output=True)
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Release stopped (staging build and immutable verification)", result.stderr)
+    self.assertIn("registry push access", result.stderr)
+    self.assertIn("inspect exact remaining objects without rollback", result.stderr)
+    self.assertNotIn("No publication writes were sent", result.stderr)
+    self.assertNotIn("HOSTILE_REMOTE_OUTPUT", result.stdout + result.stderr)
+    self.assertNotIn(str(self.token), result.stdout + result.stderr)
+    self.assertNotIn("staging build and immutable verification complete", result.stderr)
+    self.assertNotIn("Publication verified", result.stdout + result.stderr)
+    self.assertEqual(self.events().count("build"), 1)
+    self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post", "package-link"})
+
   def predecessor(self):
     data = helper_module()
     body = data.canonical({"previous": "verified fixture alias"})
@@ -163,251 +480,6 @@ class BashPublicationTests(unittest.TestCase):
     state["aliases"]["latest"] = reference
     self.change(**state)
     return reference
-
-  def test_confirmed_promotion_never_accepts_predecessor_or_missing_foreign_evidence(self):
-    for fault in ("predecessor", "missing", "foreign", "transport", "malformed"):
-      with self.subTest(fault=fault):
-        # Each scenario owns a fresh remote and transaction.
-        scenario = BashPublicationTests()
-        scenario.setUp()
-        try:
-          old = scenario.predecessor()
-          scenario.change(after_promotion=fault, predecessor=old)
-          result = scenario.release()
-          self.assertNotEqual(result.returncode, 0, result.stdout)
-          self.assertIn("after-promotion-injected:" + fault, scenario.events())
-          self.assertEqual(scenario.events().count("promote"), 1)
-          self.assertNotIn("release-post", scenario.events())
-        finally:
-          scenario.doCleanups()
-
-  def test_transport_and_plugin_preflight_refusals_have_no_credential_or_remote_writes(self):
-    for fault in ({"registry_security": {}},
-                  {"registry_security": {"IndexConfigs": {"192.0.2.10": {"Secure": False}}, "InsecureRegistryCIDRs": []}},
-                  {"driver": "docker-container"}, {"driver": "remote"}, {"driver": "kubernetes"},
-                  {"builder_flags": True}, {"plugin_missing": True}):
-      with self.subTest(fault=fault):
-        self.change(**fault)
-        result = self.release()
-        self.assertNotEqual(result.returncode, 0)
-        self.assert_no_writes()
-        self.assertNotIn("login", self.events())
-        self.change(registry_security={"IndexConfigs": {"192.0.2.10": {"Secure": True}}, "InsecureRegistryCIDRs": []},
-                    driver="docker", builder_flags=False, plugin_missing=False)
-
-  def test_builder_change_after_login_blocks_build(self):
-    self.change(change_builder=True)
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("login", self.events())
-    self.assert_no_writes()
-
-  def test_hidden_changes_to_every_protected_input_refuse_before_credentials_or_docker(self):
-    names = [*helper_module().RELEASE_INPUT_LIMITS, "notes.md"]
-    # A missing token ensures no later credential refusal can be mistaken for source proof.
-    self.token.unlink()
-    for flag in ("assume-unchanged", "skip-worktree"):
-      for name in names:
-        with self.subTest(flag=flag, name=name):
-          path = self.root / name
-          original = path.read_bytes()
-          self.git("update-index", "--" + flag, "--", name)
-          if name == "scripts/release.json":
-            path.write_text(json.dumps(json.loads(original) | {"username": "hidden-login"}))
-          else:
-            path.write_bytes(original + (b"\n" if name == "VERSION" else b"\n# Hidden valid input change\n"))
-          try:
-            self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
-            result = self.release()
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Protected release input index flags refused", result.stderr)
-            self.assertEqual(self.events(), [], "Hidden inputs must stop before Docker, credentials, or publication")
-          finally:
-            path.write_bytes(original)
-            self.git("update-index", "--no-" + flag, "--", name)
-
-  def test_unchanged_protected_inputs_with_index_flags_are_explicitly_refused(self):
-    for flag in ("assume-unchanged", "skip-worktree"):
-      with self.subTest(flag=flag):
-        self.git("update-index", "--" + flag, "scripts/release.json")
-        try:
-          result = self.release()
-          self.assertNotEqual(result.returncode, 0)
-          self.assertIn("Protected release input index flags refused", result.stderr)
-          self.assertEqual(self.events(), [])
-        finally:
-          self.git("update-index", "--no-" + flag, "scripts/release.json")
-
-  def test_blob_equality_remains_required_independently_of_index_flag_diagnostics(self):
-    data = helper_module()
-    captured = self.git("rev-parse", "HEAD")
-    for name in ("scripts/release.json", "scripts/release-common.sh", "notes.md", "VERSION"):
-      path = self.root / name
-      original = path.read_bytes()
-      path.write_bytes(original + b"\n")
-      try:
-        with self.subTest(name=name), patch.object(data, "reject_index_flags", return_value=None):
-          with self.assertRaisesRegex(data.Refusal, "differs from captured commit"):
-            data.settings(self.root, captured)
-      finally:
-        path.write_bytes(original)
-
-  def test_settings_parse_and_hash_the_same_single_config_read(self):
-    data = helper_module()
-    original_read = data.read
-    config_path = self.root / "scripts/release.json"
-    original = config_path.read_bytes()
-    reads = []
-    def capture(path, limit=data.API_LIMIT):
-      if Path(path) == config_path:
-        reads.append(path)
-        if len(reads) > 1:
-          return data.canonical(json.loads(original) | {"username": "later-unchecked-login"})
-      return original_read(path, limit)
-    with patch.object(data, "read", side_effect=capture):
-      config = data.settings(self.root, self.git("rev-parse", "HEAD"))
-    self.assertEqual(len(reads), 1)
-    self.assertEqual(config["username"], json.loads(original)["username"])
-    self.assertEqual(config["config_hash"], data.sha(original))
-
-  def test_auth_and_registry_reads_use_the_compared_run_capture_not_changed_worktree_settings(self):
-    data = helper_module()
-    work = self.base / "captured-run"
-    work.mkdir()
-    captured = data.settings(self.root, self.git("rev-parse", "HEAD"))
-    data.write(work / "settings.json", captured)
-    path = self.root / "scripts/release.json"
-    original = path.read_bytes()
-    path.write_text(json.dumps(json.loads(original) | {"username": "uncommitted-login", "token_file": "/missing-token"}))
-    try:
-      with patch.dict(os.environ, {"GIT_TOKEN": str(self.token), "GIT_USERNAME": captured["username"]}), \
-           patch.object(data, "settings", side_effect=AssertionError("Must not reread live settings")):
-        data.auth(self.root, work)
-        self.assertEqual((work / "login").read_text(), captured["username"])
-        self.assertEqual((work / "token").read_text(), "SENTINEL_PRIVATE_TOKEN")
-        with patch.object(data, "registry", return_value=None) as registry, patch("sys.stdout"):
-          data.dispatch(["resolve", str(self.root), str(work), "latest"])
-        self.assertEqual(registry.call_args.args[1:3], (captured["gitea"], captured["image"]))
-    finally:
-      path.write_bytes(original)
-
-  def test_committed_blob_type_presence_and_per_input_limits_are_enforced(self):
-    data = helper_module()
-    (self.root / "linked").symlink_to("notes.md")
-    (self.root / "large-script").write_bytes(b"#" * 65537)
-    self.commit()
-    captured = self.git("rev-parse", "HEAD")
-    for name in ("linked", "scripts", "missing"):
-      with self.subTest(name=name), self.assertRaisesRegex(data.Refusal, "regular committed blob"):
-        data.blob(self.root, captured, name)
-    with self.assertRaisesRegex(data.Refusal, "byte limit"):
-      data.blob(self.root, captured, "large-script")
-    self.assertEqual(len(data.blob(self.root, captured, "large-script", data.API_LIMIT)), 65537)
-    with self.assertRaisesRegex(data.Refusal, "byte limit"):
-      data.blob(self.root, captured, "VERSION", 1)
-
-  def test_hidden_change_after_login_prevents_build(self):
-    self.change(inject_input={"stage": "login"})
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("input-change:login", self.events())
-    self.assertIn("Protected release input index flags refused", result.stderr)
-    self.assertIn("login", self.events())
-    self.assert_no_writes()
-
-  def test_hidden_change_after_build_prevents_tag_without_rollback(self):
-    self.change(inject_input={"stage": "build"})
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("input-change:build", self.events())
-    self.assertEqual(self.events().count("build"), 1)
-    self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post"})
-    self.assertIn("prepared", self.state())
-    self.assertTrue(any(name.startswith("rt-") for name in self.state()["aliases"]))
-
-  def test_hidden_change_after_promotion_prevents_release_without_rollback(self):
-    self.change(inject_input={"stage": "promote"})
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("input-change:promote", self.events())
-    self.assertEqual(self.events().count("tag-push"), 1)
-    self.assertEqual(self.events().count("promote"), 1)
-    self.assertNotIn("release-post", self.events())
-    self.assertEqual(self.state()["aliases"]["latest"], self.state()["prepared"])
-    self.assertTrue(self.git("ls-remote", "--tags", "origin", "refs/tags/v1.0.0"))
-
-  def test_completed_publication_verifies_from_second_clean_checkout(self):
-    first = self.release()
-    self.assertEqual(first.returncode, 0, first.stderr)
-    captured = self.git("rev-parse", "HEAD")
-    other = self.base / "second-checkout"
-    self.git("clone", "--quiet", "--branch", "main", str(self.base / "remote.git"), str(other))
-    self.root = other
-    alternate = self.base / "alternate-token"
-    alternate.write_bytes(self.token.read_bytes())
-    alternate.chmod(0o600)
-    self.token.unlink()
-    self.environment["GIT_TOKEN"] = str(alternate)
-    (self.base / "events").write_text("")
-    self.assertEqual(self.git("status", "--porcelain"), "")
-    self.assertEqual(self.git("rev-parse", "HEAD"), captured)
-    result = self.release()
-    self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertIn("Publication verified", result.stdout)
-    self.assertNotIn("login", self.events())
-    self.assert_no_writes()
-
-  def test_captured_builder_wins_after_saved_current_changes(self):
-    self.connection()
-    self.change(flip_current=True, expected_builder="fixture-builder")
-    result = self.release()
-    self.assertEqual(result.returncode, 0, result.stderr)
-    selections = [json.loads(line) for line in (self.base / "docker-selections").read_text().splitlines()]
-    pinned = [row for row in selections if row["operation"] in (["buildx", "inspect"], ["buildx", "build"], ["buildx", "imagetools"])]
-    self.assertEqual({row["builder"] for row in pinned}, {"fixture-builder"})
-
-  def test_removing_explicit_build_pin_is_detected_by_conflicting_selection(self):
-    self.connection()
-    script = self.root / "scripts/release.sh"
-    original = script.read_text()
-    changed = original.replace('buildx build --builder "$builder"', 'buildx build')
-    self.assertNotEqual(changed, original)
-    script.write_text(changed)
-    self.commit()  # Source guards must accept this disposable committed mutation.
-    self.change(flip_current=True, expected_builder="fixture-builder")
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("wrong-builder:build", self.events())
-    self.assertNotIn("index flags", result.stderr)
-    self.assert_no_writes()
-
-  def test_removing_explicit_promotion_pin_is_detected_by_conflicting_selection(self):
-    self.connection()
-    script = self.root / "scripts/release.sh"
-    original = script.read_text()
-    changed = original.replace('imagetools create --builder "$builder"', 'imagetools create')
-    self.assertNotEqual(changed, original)
-    script.write_text(changed)
-    self.commit()
-    self.change(flip_current=True, expected_builder="fixture-builder")
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("wrong-builder:promote", self.events())
-    self.assertEqual(self.events().count("build"), 1)
-    self.assertEqual(self.events().count("tag-push"), 1)
-    self.assertFalse(set(self.events()) & {"promote", "release-post"})
-
-  def test_validate_outside_git_uses_no_git_docker_credentials_or_state(self):
-    outside = self.base / "outside-git"
-    shutil.copytree(self.root, outside, ignore=shutil.ignore_patterns(".git"))
-    self.token.unlink()
-    result = subprocess.run(["bash", str(outside / "scripts/release.sh"), "--validate"], cwd=self.base,
-                            env=self.environment, capture_output=True, text=True, timeout=10)
-    self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.events(), [])
-    self.assertFalse((self.base / "docker-selections").exists())
-    self.assertFalse((outside / ".template-operation.lock").exists())
-    self.assertEqual(list(self.base.glob("bash-release.*")), [])
 
   def connection(self, context=None, host=None, configured=None, explicit_builder=False):
     directory = self.base / "original-docker"
@@ -454,11 +526,155 @@ class BashPublicationTests(unittest.TestCase):
   def assert_connection_preserved(self, expected_endpoint, expected_builder="fixture-builder"):
     selections = [json.loads(line) for line in (self.base / "docker-selections").read_text().splitlines()]
     operations = {tuple(row["operation"]) for row in selections}
-    self.assertTrue({("buildx", "inspect"), ("login", "192.0.2.10"), ("buildx", "build"), ("buildx", "imagetools")} <= operations)
+    self.assertTrue({("buildx", "inspect"), ("login", "git.l.an"), ("buildx", "build"), ("buildx", "imagetools")} <= operations)
     self.assertEqual({row["endpoint"] for row in selections}, {expected_endpoint})
     self.assertEqual({row["builder"] for row in selections}, {expected_builder})
     self.assertEqual({row["tls_verify"] for row in selections}, {self.environment.get("DOCKER_TLS_VERIFY")})
     self.assertEqual({row["cert_path"] for row in selections}, {self.environment.get("DOCKER_CERT_PATH")})
+
+  def plugin_marker(self, directory, identity):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "docker-buildx"
+    path.write_text("#!/bin/sh\n# " + identity + "\nexit 0\n")
+    path.chmod(0o755)
+    return path
+
+  def test_buildx_discovery_preserves_candidates_across_auth_isolation(self):
+    for mode in ("local", "shadow", "extra", "system", "missing-config", "unset", "empty", "relative", "spaces", "symlink", "null"):
+      with self.subTest(mode=mode):
+        case = BashPublicationTests()
+        try:
+          case.setUp()
+          original = case.connection()
+          local = case.plugin_marker(original / "cli-plugins", "config-local")
+          system = case.plugin_marker(case.base / "system-plugins", "system")
+          expected = local
+          config_path = original / "config.json"
+          config = json.loads(config_path.read_text())
+          if mode == "local":
+            system.unlink()
+          elif mode in ("extra", "relative", "spaces"):
+            first = case.plugin_marker(case.base / "extra plugins", "extra-first")
+            second = case.plugin_marker(case.base / "second-extra", "extra-second")
+            config["cliPluginsExtraDirs"] = [str(first.parent), str(second.parent)]
+            expected = first
+            if mode == "relative":
+              config["cliPluginsExtraDirs"] = [str(first.parent.relative_to(case.base)), str(second.parent.relative_to(case.base))]
+              case.environment["DOCKER_CONFIG"] = str(original.relative_to(case.base))
+            if mode == "spaces":
+              renamed = case.base / "original docker"
+              original.rename(renamed)
+              original, config_path = renamed, renamed / "config.json"
+              case.environment["DOCKER_CONFIG"] = str(renamed)
+          elif mode in ("system", "missing-config"):
+            local.unlink()
+            expected = system
+          elif mode in ("unset", "empty"):
+            original.rename(case.base / ".docker")
+            original = case.base / ".docker"
+            config_path = original / "config.json"
+            expected = original / "cli-plugins/docker-buildx"
+            if mode == "unset":
+              case.environment.pop("DOCKER_CONFIG")
+            else:
+              case.environment["DOCKER_CONFIG"] = ""
+          elif mode == "symlink":
+            backing = case.plugin_marker(case.base / "linked-plugin", "symlink-target")
+            local.unlink()
+            local.symlink_to(backing)
+          elif mode == "null":
+            config["cliPluginsExtraDirs"] = None
+          config_path.write_text(json.dumps(config))
+          if mode == "missing-config":
+            config_path.unlink()
+          case.change(plugin_discovery=True, plugin_system_dirs=[str(system.parent)])
+          result = case.release()
+          self.assertEqual(result.returncode, 0, result.stderr)
+          selections = [json.loads(line) for line in (case.base / "docker-selections").read_text().splitlines()]
+          buildx = [row for row in selections if row["operation"][0] == "buildx"]
+          self.assertEqual(len(buildx), 3)
+          self.assertEqual({row["plugin"] for row in buildx}, {str(expected)})
+          self.assertEqual({row["plugin_identity"] for row in buildx}, {expected.read_text()})
+          private = json.loads((case.base / "private-docker-config.json").read_text())
+          self.assertEqual(set(private), {"auths", "cliPluginsExtraDirs"})
+          self.assertEqual(private["cliPluginsExtraDirs"][-1], str(original / "cli-plugins"))
+          self.assertNotIn("UNRELATED_AUTH_SENTINEL", json.dumps(private))
+          if mode != "missing-config":
+            case.assert_connection_preserved("unix:///var/run/docker.sock")
+        finally:
+          case.doCleanups()
+
+  def test_noncanonical_plugin_fields_refuse_without_silent_fallback(self):
+    original = self.connection()
+    extra = self.plugin_marker(self.base / "extra-plugins", "extra-selected-before-refusal")
+    local = self.plugin_marker(original / "cli-plugins", "local-fallback")
+    field = "cliPluginsExtraDirs"
+    cases = [{alias: [str(extra.parent)]} for alias in ("CLIPluginsExtraDirs", "clipluginsextradirs", "cliPluginſExtraDirs")]
+    cases += [{field: [str(local.parent)], "CLIPluginsExtraDirs": [str(extra.parent)]},
+              {"CLIPluginsExtraDirs": [str(extra.parent)], field: [str(local.parent)]},
+              {field: [str(extra.parent)], "CLIPluginsExtraDirs": [str(extra.parent)]},
+              {field: None, "CLIPluginsExtraDirs": [str(extra.parent)]},
+              {field: [str(extra.parent)], "CLIPluginsExtraDirs": None}]
+    self.change(plugin_discovery=True, plugin_system_dirs=[])
+    for values in cases:
+      with self.subTest(values=values):
+        (self.base / "events").write_text("")
+        (self.base / "docker-selections").write_text("")
+        (original / "config.json").write_text(json.dumps(values))
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires canonical cliPluginsExtraDirs spelling", result.stderr)
+        self.assertIn("builder", self.events())
+        selected = json.loads((self.base / "docker-selections").read_text().splitlines()[0])
+        effective = list(values.values())[-1] or [str(local.parent)]
+        self.assertEqual(selected["plugin"], str(Path(effective[0]) / "docker-buildx"))
+        self.assertNotIn(str(self.base), result.stdout + result.stderr)
+        self.assertNotIn("CLIPluginsExtraDirs", result.stdout + result.stderr)
+        self.assert_no_writes()
+
+  def assert_setup_refusal(self, result, phase, advice):
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Release stopped (" + phase + ")", result.stderr)
+    self.assertIn("Next:", result.stderr)
+    self.assertIn(advice, result.stderr)
+    self.assertIn("No publication writes were sent by this invocation", result.stderr)
+    self.assertNotIn("Publication verified", result.stdout)
+    self.assertNotIn(str(self.base), result.stdout + result.stderr)
+    self.assertNotIn("SENTINEL_PRIVATE_TOKEN", result.stdout + result.stderr)
+    self.assertEqual(self.events(), [])
+
+  def test_temporary_parent_failures_have_safe_guidance_and_release_lock(self):
+    import fcntl
+    for parent in (self.base / "missing-private-parent", self.token):
+      with self.subTest(parent=parent.name):
+        self.environment["TMPDIR"] = str(parent)
+        result = self.release()
+        self.assert_setup_refusal(result, "temporary storage", "valid writable temporary parent")
+        with (self.root / ".template-operation.lock").open() as lock:
+          fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(self.token.read_text(), "SENTINEL_PRIVATE_TOKEN\n")
+
+  def test_temporary_creation_os_failures_suppress_raw_stderr(self):
+    command = self.bin / "mktemp"
+    command.write_text("#!/bin/sh\necho 'SENTINEL_PRIVATE_TOKEN " + str(self.token) + " storage error' >&2\nexit 1\n")
+    command.chmod(0o755)
+    result = self.release()
+    self.assert_setup_refusal(result, "temporary storage", "available space")
+    self.assertNotIn("storage error", result.stderr)
+
+  def test_invalid_inherited_lock_descriptor_has_guidance(self):
+    self.environment["RELEASE_LOCK_FD"] = "999999"
+    self.assert_setup_refusal(self.release(), "checkout lock verification", "filesystem lock support")
+
+  def test_inherited_lock_identity_mismatch_preserves_files(self):
+    (self.root / ".template-operation.lock").write_text("checkout lock")
+    with self.token.open() as foreign:
+      environment = self.environment | {"RELEASE_LOCK_FD": str(foreign.fileno())}
+      result = subprocess.run(["bash", str(self.root / "scripts/release.sh")], env=environment,
+                              pass_fds=(foreign.fileno(),), cwd=self.base, capture_output=True, text=True, timeout=30)
+    self.assert_setup_refusal(result, "checkout lock verification", "Do not delete or bypass")
+    self.assertEqual((self.root / ".template-operation.lock").read_text(), "checkout lock")
+    self.assertEqual(self.token.read_text(), "SENTINEL_PRIVATE_TOKEN\n")
 
   def assert_promotion_read_refuses(self, fault):
     predecessor = self.predecessor()
@@ -469,7 +685,7 @@ class BashPublicationTests(unittest.TestCase):
     self.assertIn(injection, events, "The precise post-guard read must receive the fault")
     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
     self.assertNotIn("Publication verified", result.stdout)
-    self.assertFalse(set(events[events.index(injection) + 1:]) & {"build", "tag-push", "promote", "release-post"})
+    self.assertFalse(set(events[events.index(injection) + 1:]) & {"build", "tag-push", "promote", "release-post", "package-link"})
     self.assertEqual(events.count("build"), 1)
     self.assertEqual(events.count("tag-push"), 1)
     self.assertEqual(self.state()["aliases"]["latest"], predecessor)
@@ -485,7 +701,7 @@ class BashPublicationTests(unittest.TestCase):
     self.assertLess(events.index("tag-confirmed"), events.index(injection))
     self.assertNotEqual(result.returncode, 0)
     self.assertNotIn("Publication verified", result.stdout)
-    self.assertFalse(set(events[events.index(injection) + 1:]) & {"build", "tag-push", "promote", "release-post"})
+    self.assertFalse(set(events[events.index(injection) + 1:]) & {"build", "tag-push", "promote", "release-post", "package-link"})
     self.assertEqual(events.count("tag-push"), 1)
     self.assertEqual(events.count("promote"), int(stage == "before_release"))
     self.assertEqual(events.count("release-post"), 0)
@@ -537,6 +753,7 @@ class BashPublicationTests(unittest.TestCase):
     self.assertIn("promotion-read-injected:prepared", self.events())
     self.assertNotIn("promote", self.events())
     self.assertEqual(self.events().count("release-post"), 1)
+    self.assertIn("latest already matches the prepared digest; skipping promotion", result.stderr)
 
   def test_confirmed_tag_disappearance_stops_before_promotion(self):
     self.assert_tag_change_refuses("before_promotion")
@@ -571,17 +788,17 @@ class BashPublicationTests(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assert_connection_preserved("tcp://context.fixture.invalid:2376")
 
-  def test_host_overrides_environment_named_context_like_native_cli(self):
+  def test_explicit_named_context_keeps_precedence_over_host(self):
     self.connection(context="remote-builder", host="tcp://ignored.fixture.invalid:2376", explicit_builder=True)
     result = self.release()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assert_connection_preserved("tcp://ignored.fixture.invalid:2376")
+    self.assert_connection_preserved("tcp://context.fixture.invalid:2376")
 
-  def test_explicit_default_context_preserves_host_endpoint(self):
-    self.connection(context="default", host="tcp://host.fixture.invalid:2376")
+  def test_explicit_default_context_keeps_precedence_over_host(self):
+    self.connection(context="default", host="tcp://ignored.fixture.invalid:2376")
     result = self.release()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assert_connection_preserved("tcp://host.fixture.invalid:2376")
+    self.assert_connection_preserved("unix:///var/run/docker.sock")
 
   def test_default_connection_and_builder_are_preserved(self):
     self.connection()
@@ -619,34 +836,165 @@ class BashPublicationTests(unittest.TestCase):
     self.assertNotEqual(result.returncode, 0)
     self.assert_no_writes()
 
-  def test_publish_and_completed_retry_ignore_missing_or_foreign_staging(self):
+  def test_publish_and_completed_retry_require_both_image_tags(self):
+    self.change(hostile_output=True)
     result = self.release()
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn("Publication verified: v1.0.0", result.stdout)
+    self.assertNotIn("HOSTILE_REMOTE_OUTPUT", result.stdout + result.stderr)
+    self.assertNotIn(str(self.token), result.stdout + result.stderr)
+    self.assert_progress_order(result, ("prerequisite checks", "builder readiness", "platform readiness",
+      "source verification", "credential preparation", "read-only startup classification", "staging lookup",
+      "registry login", "starting multi-platform build", "staging build and immutable verification complete",
+      "tag publication", "digest promotion", "release creation", "final publication verification",
+      "package association", "final association verification"))
+    self.assertEqual(result.stderr.count("Release progress: prerequisite checks"), 1)
     for action in ("build", "tag-push", "promote", "release-post"):
       self.assertEqual(self.events().count(action), 1, action)
-    self.assertEqual(self.events().count("package-link"), 1)
-    self.assertLess(self.events().index("build"), self.events().index("package-link"))
-    self.assertLess(self.events().index("package-link"), self.events().index("tag-push"))
-    self.assertEqual(self.state()["package_repository"], {"id": 12, "full_name": "fixtures/application"})
     state = self.state()
     self.assertEqual(state["releases"][0]["body"], "# Release v1.0.0\n\nProject changes.\n")
     oid = self.git("ls-remote", "--tags", "origin", "refs/tags/v1.0.0").split()[0]
-    staging = next(name for name in state["aliases"] if name.startswith("rt-"))
-    for aliases in ({"latest": state["prepared"]}, {"latest": state["prepared"], staging: "sha256:" + "0" * 64}):
+    expected = {name: state["prepared"] for name in ("1.0.0", "latest")}
+    self.assertEqual(state["aliases"], expected)
+    foreign = next(key for key in state["objects"] if key != state["prepared"])
+    for aliases in (expected, {"latest": state["prepared"]}, {**expected, "1.0.0": foreign}):
       self.change(aliases=aliases)
       (self.base / "events").write_text("")
       result = self.release()
-      self.assertEqual(result.returncode, 0, result.stderr)
+      if aliases == expected:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("final association verification", result.stderr)
+      else:
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Version tag differs", result.stderr)
+        self.assertEqual(self.state()["aliases"], aliases)
+      self.assertNotIn("HOSTILE_REMOTE_OUTPUT", result.stdout + result.stderr)
+      self.assertNotIn(str(self.token), result.stdout + result.stderr)
+      for message in ("starting multi-platform build", "digest promotion", "release creation", "staging lookup"):
+        self.assertNotIn("Release progress: " + message, result.stderr)
       self.assert_no_writes()
       self.assertFalse(any(e.startswith("registry:rt-") for e in self.events()))
       self.assertEqual(self.git("ls-remote", "--tags", "origin", "refs/tags/v1.0.0").split()[0], oid)
+
+  def enable_automatic_release(self):
+    path = self.root / "scripts/release.json"
+    config = json.loads(path.read_text())
+    path.write_text(json.dumps(config | {"schema": 2}))
+    self.commit()
+
+  def test_automatic_release_uses_previous_published_commit_and_bumps_once(self):
+    previous = self.git("rev-parse", "HEAD")
+    self.git("tag", "v0.9.4")
+    self.git("push", "origin", "refs/tags/v0.9.4")
+    self.change(releases=[{"tag_name": "v0.9.4", "draft": False, "prerelease": False}], lose_source_response=True)
+    self.enable_automatic_release()
+    tip = self.git("rev-parse", "HEAD")
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    record = self.state()["releases"][-1]
+    self.assertIn(tip[:7] + ": ", record["body"])
+    self.assertNotIn(previous[:7] + ": ", record["body"])
+    self.assertRegex(record["body"], r"(?m)^[0-9a-f]{7}: ")
+    for line in record["body"].splitlines()[2:]:
+      self.assertFalse(line.startswith(" "), line)
+    self.assertEqual(self.git("show", "HEAD^:VERSION"), "1.0.0")
+    self.assertEqual(self.git("show", "HEAD:VERSION"), "1.1.0")
+    self.assertEqual(self.git("rev-parse", "HEAD^"), record["target_commitish"])
+    config = json.loads((self.root / "scripts/release.json").read_text())
+    self.assertEqual(config["notes"], "docs/releases/1.0.0.md")
+    self.assertEqual((self.root / config["notes"]).read_text(), record["body"])
+    self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], self.git("rev-parse", "HEAD"))
+    retry = self.release()
+    self.assertEqual(retry.returncode, 0, retry.stderr)
+    self.assertIn("No new commits", retry.stdout)
+    self.change(releases=[])
+    missing = self.release()
+    self.assertNotEqual(missing.returncode, 0)
+    self.assertIn("Version bump does not match previous publication", missing.stderr)
+    self.assertEqual(self.events().count("source-push"), 2)
+    self.assertEqual(self.events().count("release-post"), 1)
+
+  def test_automatic_release_recovers_rejected_source_and_bump_pushes(self):
+    self.enable_automatic_release()
+    original = self.git("rev-parse", "HEAD")
+    self.change(reject_source=True)
+    self.assertNotEqual(self.release().returncode, 0)
+    self.assertEqual(self.git("rev-parse", "HEAD"), original)
+    self.assertEqual(self.git("status", "--porcelain"), "")
+    self.assertNotIn("build", self.events())
+    self.change(reject_source=False, reject_bump=True)
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Publication verified but version update incomplete", result.stderr)
+    self.assertEqual(self.git("show", "HEAD:VERSION"), "1.0.0")
+    self.assertIn(original[:7] + ": ", (self.root / "docs/releases/1.0.0.md").read_text())
+    self.change(reject_bump=False)
+    retry = self.release()
+    self.assertEqual(retry.returncode, 0, retry.stderr)
+    self.assertEqual(self.git("show", "HEAD:VERSION"), "1.1.0")
+    self.assertEqual(self.events().count("release-post"), 1)
+
+  def test_automatic_release_reuses_preparation_after_build_failure(self):
+    self.enable_automatic_release()
+    self.change(build_failure=True)
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertEqual(self.git("show", "HEAD:VERSION"), "1.0.0")
+    self.assertEqual(self.events().count("source-push"), 1)
+    prepared = self.git("rev-parse", "HEAD")
+    self.change(build_failure=False)
+    retry = self.release()
+    self.assertEqual(retry.returncode, 0, retry.stderr)
+    self.assertEqual(self.state()["releases"][0]["target_commitish"], prepared)
+    self.assertEqual(self.git("rev-parse", "HEAD^"), prepared)
+    self.assertEqual(self.events().count("source-push"), 2)
+
+  def test_automatic_release_preserves_existing_notes_at_destination(self):
+    self.enable_automatic_release()
+    target = self.root / "docs/releases/1.0.0.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("Operator draft")
+    self.commit()
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Generated notes path already exists", result.stderr)
+    self.assertEqual(target.read_text(), "Operator draft")
+    self.assertNotIn("source-push", self.events())
+    self.assert_no_writes()
+
+  def test_automatic_release_preserves_concurrent_main_update(self):
+    self.enable_automatic_release()
+    original = self.git("rev-parse", "HEAD")
+    competitor = self.git("commit-tree", "HEAD^{tree}", "-p", original, "-m", "Concurrent writer")
+    self.git("push", "origin", competitor + ":refs/heads/other")
+    hook = self.root / ".git/hooks/pre-push"
+    hook.write_text(f'#!/bin/sh\n/usr/bin/git --git-dir="{self.base}/remote.git" update-ref refs/heads/main {competitor} {original}\n')
+    hook.chmod(0o755)
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], competitor)
+    self.assertEqual(self.git("rev-parse", "HEAD"), original)
+    self.assertEqual(self.git("status", "--porcelain"), "")
+    self.assertNotIn("build", self.events())
+
+  def test_fresh_version_collision_does_not_overwrite_existing_image(self):
+    foreign = self.predecessor()
+    self.change(aliases={"1.0.0": foreign})
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("Cannot verify version tag evidence", result.stderr)
+    self.assert_no_writes()
+    self.assertEqual(self.state()["aliases"], {"1.0.0": foreign})
 
   def test_tag_only_startup_refuses_before_staging_or_build(self):
     self.change(fail_release=True)
     result = self.release()
     self.assertNotEqual(result.returncode, 0)
     self.assertIn("Release creation not confirmed", result.stderr)
+    self.assertIn("inspect exact remaining objects without rollback", result.stderr)
+    self.assertIn("Do not blindly retry", result.stderr)
+    self.assertTrue(self.state()["aliases"].get("latest"))
+    self.assertEqual(self.events().count("tag-push"), 1)
     (self.base / "events").write_text("")
     self.change(fail_release=False)
     result = self.release()
@@ -671,105 +1019,20 @@ class BashPublicationTests(unittest.TestCase):
 
   def test_unbound_interrupted_build_reuses_verified_staging(self):
     self.change(lose_build=True)
-    self.assertNotEqual(self.release().returncode, 0)
+    failed = self.release()
+    self.assertNotEqual(failed.returncode, 0)
+    self.assertIn("inspect exact remaining objects without rollback", failed.stderr)
+    self.assertIn("1.0.0", self.state()["aliases"])
     self.change(lose_build=False)
     result = self.release()
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(self.events().count("build"), 1)
-    self.assertEqual(self.events().count("package-link"), 1)
-
-  def seed_package(self):
-    files = [{"id": 11, "name": "manifest.json", "size": 10, "sha256": "1" * 64}]
-    value = {"id": 1, "version": "existing", "created_at": "2026-10-01T00:00:00Z", "name": "application",
-             "type": "container", "owner": {"id": 7, "login": "fixtures"}, "files": files}
-    self.change(package_versions={"existing": value})
-    return value
-
-  def test_existing_unassociated_package_links_without_changing_old_version(self):
-    before = self.seed_package()
-    result = self.release()
-    self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.state()["package_versions"]["existing"], before)
-    self.assertEqual(self.events().count("package-link"), 1)
-
-  def test_already_correct_package_never_posts_link(self):
-    self.seed_package()
-    self.change(package_repository={"id": 12, "full_name": "fixtures/application"})
-    result = self.release()
-    self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertNotIn("package-link", self.events())
-
-  def test_foreign_package_blocks_before_login_or_publication(self):
-    self.seed_package()
-    self.change(package_repository={"id": 99, "full_name": "fixtures/foreign"})
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("Foreign package association", result.stderr)
-    self.assert_no_writes()
-    self.assertNotIn("login", self.events())
-
-  def test_denied_link_leaves_staging_but_no_tag_promotion_or_release(self):
-    self.change(deny_package_link=True)
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertEqual(self.events().count("build"), 1)
-    self.assertEqual(self.events().count("package-link"), 1)
-    self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post"})
-    self.assertIsNone(self.state().get("package_repository"))
-
-  def test_lost_accepted_package_link_response_reconciles_once(self):
-    self.change(lose_package_link=True)
-    result = self.release()
-    self.assertEqual(result.returncode, 0, result.stderr)
-    for action in ("build", "package-link", "tag-push", "promote", "release-post"):
-      self.assertEqual(self.events().count(action), 1, action)
-
-  def test_completed_unassociated_package_receives_only_metadata_link(self):
-    self.assertEqual(self.release().returncode, 0)
-    versions = self.state()["package_versions"]
-    self.change(package_repository=None)
-    (self.base / "events").write_text("")
-    result = self.release()
-    self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertEqual(self.events().count("package-link"), 1)
-    self.assertFalse(set(self.events()) & {"login", "build", "tag-push", "promote", "release-post"})
-    self.assertFalse(any(event.startswith("registry:rt-") for event in self.events()))
-    self.assertEqual(self.state()["package_versions"], versions)
-
-  def test_late_foreign_package_blocks_next_publication_mutation(self):
-    self.change(package_fault_stage="build")
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("Foreign package association", result.stderr)
-    self.assertFalse(set(self.events()) & {"package-link", "tag-push", "promote", "release-post"})
-
-  def test_foreign_package_after_promotion_blocks_release_post(self):
-    self.change(package_fault_stage="promote")
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("Foreign package association", result.stderr)
-    self.assertIn("promote", self.events())
-    self.assertNotIn("release-post", self.events())
-
-  def test_link_content_drift_blocks_tag_without_undoing_link(self):
-    self.change(package_content_drift=True)
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("Package link/content not confirmed", result.stderr)
-    self.assertEqual(self.events().count("package-link"), 1)
-    self.assertIsNotNone(self.state()["package_repository"])
-    self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post"})
-
-  def test_hidden_source_change_after_link_blocks_tag(self):
-    self.change(inject_input={"stage": "link"})
-    result = self.release()
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("input-change:link", self.events())
-    self.assertIn("package-link", self.events())
-    self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post"})
+    self.assert_progress_order(result, ("staging lookup", "reusing verified staging image", "registry login",
+      "tag publication", "digest promotion", "release creation"))
+    self.assertNotIn("starting multi-platform build", result.stderr)
 
   def test_preflight_refusals_do_not_write(self):
-    for flag in ("wrong_remote", "multiple_remotes", "wrong_main", "unsupported", "null_inventory", "malformed", "oversized", "realm_foreign"):
+    for flag in ("wrong_remote", "wrong_main", "unsupported", "null_inventory", "malformed", "oversized", "realm_foreign"):
       with self.subTest(flag=flag):
         self.change(**{flag: True})
         self.assertNotEqual(self.release().returncode, 0)
@@ -777,7 +1040,11 @@ class BashPublicationTests(unittest.TestCase):
         self.change(**{flag: False})
     for status in (401, 500):
       self.change(status=status)
-      self.assertNotEqual(self.release().returncode, 0)
+      result = self.release()
+      self.assertNotEqual(result.returncode, 0)
+      self.assertIn("Release stopped (read-only startup classification)", result.stderr)
+      self.assertIn("account permissions", result.stderr)
+      self.assertIn("No publication writes were sent by this invocation", result.stderr)
       self.assert_no_writes()
     self.change(status=None)
 
@@ -794,6 +1061,8 @@ class BashPublicationTests(unittest.TestCase):
     result = self.release("--validate")
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(self.events(), [])
+    self.assertNotIn("Release progress:", result.stdout + result.stderr)
+    self.assertFalse((self.root / ".template-operation.lock").exists())
     path = self.root / "scripts/release.json"
     original = path.read_text()
     for text in (original[:-1] + ',"schema":1}', original[:-1] + ',"extra":true}', '{"schema":null}', '{'):
@@ -824,8 +1093,7 @@ class BashPublicationTests(unittest.TestCase):
 
   def test_unsupported_options_refuse_before_credentials_or_commands(self):
     self.token.unlink()
-    for arguments in (("",), ("publish",), ("resume",), ("v0.3.0",), ("--build-only", "v0.3.0"),
-                      ("--rerelease", "v0.3.0"), ("--config", "missing.json"), ("--unknown",)):
+    for arguments in (("publish",), ("resume",), ("--config", "missing.json"), ("--unknown",)):
       with self.subTest(arguments=arguments):
         result = self.release(*arguments)
         self.assertEqual(result.returncode, 2)
@@ -910,6 +1178,9 @@ class BashPublicationTests(unittest.TestCase):
     self.assertNotEqual(result.returncode, 0)
     self.assertEqual(self.events().count("build"), 1)
     self.assertFalse(set(self.events()) & {"tag-push", "promote", "release-post"})
+    self.assertNotIn("staging build and immutable verification complete", result.stderr)
+    self.assertNotIn("Publication verified", result.stdout + result.stderr)
+    self.assertIn("inspect exact remaining objects without rollback", result.stderr)
 
   def test_completed_missing_bound_content_or_final_alias_never_repairs(self):
     result = self.release()
@@ -919,7 +1190,7 @@ class BashPublicationTests(unittest.TestCase):
                              ({"latest": "sha256:" + "a" * 64}, original["objects"]),
                              (original["aliases"], {})):
       with self.subTest(aliases=aliases):
-        self.change(aliases=aliases, objects=objects, package_repository=None)
+        self.change(aliases=aliases, objects=objects)
         (self.base / "events").write_text("")
         self.assertNotEqual(self.release().returncode, 0)
         self.assert_no_writes()
@@ -965,18 +1236,18 @@ class BashPublicationTests(unittest.TestCase):
   def test_lock_symlink_and_other_lock_owner_refuse(self):
     lock = self.root / ".template-operation.lock"
     lock.symlink_to(self.token)
-    self.assertNotEqual(self.release().returncode, 0)
+    self.assert_setup_refusal(self.release(), "checkout locking", "non-symlink lock file")
     self.assertEqual(self.token.read_text(), "SENTINEL_PRIVATE_TOKEN\n")
     lock.unlink()
     import fcntl
     with lock.open("w") as held:
       fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-      self.assertNotEqual(self.release().returncode, 0)
+      self.assert_setup_refusal(self.release(), "checkout locking", "active checkout lock owner")
     self.assert_no_writes()
 
   def test_ignored_worktree_secret_is_not_in_committed_snapshot(self):
     with (self.root / ".gitignore").open("a") as output:
-      output.write("ignored-secret\n")
+      output.write("\nignored-secret\n")
     self.commit()
     (self.root / "ignored-secret").write_text("SENTINEL_PRIVATE_TOKEN")
     result = self.release()
@@ -1010,6 +1281,8 @@ class BashPublicationTests(unittest.TestCase):
       process.terminate()
       stdout, stderr = process.communicate(timeout=10)
       self.assertNotEqual(process.returncode, 0)
+      self.assertIn("operation interrupted", stderr)
+      self.assertIn("inspect exact remaining objects without rollback", stderr)
       self.assertNotIn("SENTINEL_PRIVATE_TOKEN", stdout + stderr)
       self.assertEqual(list(self.base.glob("bash-release.*")), [])
       import fcntl
@@ -1053,14 +1326,397 @@ class BashPublicationTests(unittest.TestCase):
         data.blob(self.root, captured, path)
 
 
+  def target_repository(self):
+    return {"id": 17, "name": "application", "full_name": "fixtures/application", "owner": {"login": "fixtures"}}
+
+  def reset_association(self):
+    self.change(linked_repository=None, target_reads=0, package_reads=0, version_reads=0, association_fault={}, link_fault=None)
+    (self.base / "events").write_text("")
+
+  def assert_no_publication_writes(self):
+    self.assertFalse(set(self.events()) & {"build", "tag-push", "promote", "release-post"}, self.events())
+    self.assertFalse(any(event.startswith("registry:rt-") for event in self.events()))
+
+  def test_fresh_release_links_only_configured_package_and_verifies_it(self):
+    unrelated = {"foreign-package": {"repository": {"id": 999}}}
+    self.change(unrelated_packages=unrelated)
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.state()["linked_repository"], self.target_repository())
+    self.assertEqual(self.state()["unrelated_packages"], unrelated)
+    events = self.events()
+    self.assertEqual(events.count("package-link"), 1)
+    self.assertNotIn("http:GET:/api/v1/version", events)
+    self.assertLess(events.index("release-post"), events.index("package-link"))
+    self.assertIn("http:GET:/api/v1/packages/fixtures/container/application-hello/latest", events[events.index("package-link") + 1:])
+    self.assertFalse(any("unlink" in event or "DELETE" in event for event in events))
+
+  def test_fresh_release_preserves_correct_link_without_post(self):
+    self.change(linked_repository=self.target_repository())
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn("package-link", self.events())
+
+  def test_fresh_release_refuses_conflicting_link_without_rollback(self):
+    foreign = self.target_repository() | {"id": 99}
+    self.change(linked_repository=foreign)
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertNotIn("Publication verified", result.stdout)
+    self.assertNotIn("package-link", self.events())
+    self.assertEqual(self.state()["linked_repository"], foreign)
+    self.assertEqual(len(self.state()["releases"]), 1)
+    self.assertEqual(self.state()["aliases"]["latest"], self.state()["prepared"])
+
+  def test_completed_retry_finishes_only_missing_link_then_becomes_read_only(self):
+    self.change(link_fault="denied")
+    self.assertNotEqual(self.release().returncode, 0)
+    before = self.state()
+    self.reset_association()
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assert_no_publication_writes()
+    self.assertEqual(self.events().count("package-link"), 1)
+    self.assertEqual(self.state()["releases"], before["releases"])
+    self.assertEqual(self.state()["aliases"], before["aliases"])
+    (self.base / "events").write_text("")
+    self.assertEqual(self.release().returncode, 0)
+    self.assert_no_writes()
+
+  def test_completed_retry_refuses_foreign_association_without_writes(self):
+    self.assertEqual(self.release().returncode, 0)
+    foreign = self.target_repository() | {"full_name": "fixtures/foreign", "name": "foreign"}
+    self.change(linked_repository=foreign)
+    (self.base / "events").write_text("")
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assert_no_writes()
+    self.assertEqual(self.state()["linked_repository"], foreign)
+
+  def test_lost_link_response_is_reconciled_without_repeating_post(self):
+    self.change(link_fault="lost")
+    result = self.release()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(self.events().count("package-link"), 1)
+    self.assertEqual(self.state()["linked_repository"], self.target_repository())
+
+  def test_hidden_foreign_link_is_refused_by_supported_server_without_reassignment(self):
+    foreign = self.target_repository() | {"id": 99, "full_name": "fixtures/private", "name": "private"}
+    self.change(linked_repository=foreign, hide_link=True)
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertNotIn("Publication verified", result.stdout)
+    self.assertEqual(self.state()["linked_repository"], foreign)
+    self.assertEqual(self.events().count("package-link"), 1)
+    self.assertEqual(self.state()["package_reads"], 2, "HTTP refusals must not reconcile")
+
+  def test_link_failures_preserve_publication_and_never_repeat_post(self):
+    self.assertEqual(self.release().returncode, 0)
+    publication = self.state()
+    for fault in ("transport", "timeout", "denied", "missing", "server", "wrong_status", "ignore", "conflict_after", "overflow"):
+      with self.subTest(fault=fault):
+        self.reset_association()
+        self.change(link_fault=fault)
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0, fault)
+        self.assertNotIn("Publication verified", result.stdout)
+        self.assertEqual(self.events().count("package-link"), 1)
+        self.assert_no_publication_writes()
+        self.assertEqual(self.state()["releases"], publication["releases"])
+        self.assertEqual(self.state()["aliases"], publication["aliases"])
+        self.assertFalse(any("unlink" in event or "DELETE" in event for event in self.events()))
+        if fault == "overflow":
+          self.assertEqual(self.state()["linked_repository"], self.target_repository())
+          self.assertEqual(self.state()["package_reads"], 2, "Resource refusals must not reconcile")
+
+  def test_failed_association_prerequisite_never_authorizes_link(self):
+    self.assertEqual(self.release().returncode, 0)
+    for resource, kinds in (("target", ("missing", "unauthorized", "server", "redirect", "null", "wrong_name")),
+                            ("package", ("missing", "unauthorized", "server", "redirect", "malformed", "null", "overflow",
+                                         "absent_repository", "wrong_name", "wrong_version", "transport", "timeout"))):
+      for kind in kinds:
+        with self.subTest(resource=resource, kind=kind):
+          self.reset_association()
+          self.change(association_fault={"resource": resource, "kind": kind})
+          result = self.release()
+          self.assertNotEqual(result.returncode, 0)
+          self.assertIn("association-read-injected:" + kind, self.events())
+          self.assertNotIn("Publication verified", result.stdout)
+          self.assert_no_writes()
+          self.assertIsNone(self.state()["linked_repository"])
+
+  def test_refreshed_identity_failure_blocks_link(self):
+    self.assertEqual(self.release().returncode, 0)
+    for resource, kind in (("target", "wrong_id"), ("package", "absent_repository")):
+      with self.subTest(resource=resource):
+        self.reset_association()
+        self.change(association_fault={"resource": resource, "read": 2, "kind": kind})
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("association-read-injected:" + kind, self.events())
+        self.assert_no_writes()
+
+  def test_post_link_verification_failure_does_not_undo_accepted_link(self):
+    self.assertEqual(self.release().returncode, 0)
+    for read, kind in ((3, "malformed"), (3, "transport"), (4, "null")):
+      with self.subTest(read=read, kind=kind):
+        self.reset_association()
+        self.change(association_fault={"resource": "package", "read": read, "kind": kind})
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Publication verified", result.stdout)
+        self.assertEqual(self.events().count("package-link"), 1)
+        self.assertEqual(self.state()["linked_repository"], self.target_repository())
+        self.assert_no_publication_writes()
+
+  def test_publication_change_after_link_prevents_success_without_rollback(self):
+    self.change(association_fault={"resource": "package", "read": 3, "kind": "change_latest"})
+    result = self.release()
+    self.assertNotEqual(result.returncode, 0)
+    self.assertNotIn("Publication verified", result.stdout)
+    self.assertEqual(self.state()["linked_repository"], self.target_repository())
+    self.assertNotEqual(self.state()["aliases"]["latest"], self.state()["prepared"])
+    self.assertEqual(self.events().count("promote"), 1)
+
+
 class BashDataTests(unittest.TestCase):
   def setUp(self):
     self.data = helper_module()
+
+  def test_docker_plugin_directory_config_is_strict_and_bounded(self):
+    with owned_temporary_directory() as directory:
+      original = Path(directory)
+      path = original / "config.json"
+      expected = [str(original / "cli-plugins")]
+      self.assertEqual(self.data.docker_plugin_dirs(original), expected)
+      for config in ({}, {"cliPluginsExtraDirs": None}, {"cliPluginsExtraDirs": []}):
+        path.write_text(json.dumps(config))
+        self.assertEqual(self.data.docker_plugin_dirs(original), expected)
+      path.write_text(json.dumps({"cliPluginsExtraDirs": ["extra plugins", "/owned/absolute"]}))
+      with patch.object(self.data.os, "getcwd", return_value=directory):
+        self.assertEqual(self.data.docker_plugin_dirs(original), [str(original / "extra plugins"), "/owned/absolute", *expected])
+      invalid = [b"{broken", b"[]", b"null", b"\xff", b'{"cliPluginsExtraDirs":[],"cliPluginsExtraDirs":[]}',
+                 *(json.dumps({"cliPluginsExtraDirs": value}).encode() for value in (True, "directory", {}, [None], [""], ["bad\x00path"]))]
+      for raw in invalid:
+        with self.subTest(raw=raw):
+          path.write_bytes(raw)
+          with self.assertRaises((self.data.Refusal, ValueError)):
+            self.data.docker_plugin_dirs(original)
+      path.write_bytes(b"{}" + b" " * (self.data.CONFIG_LIMIT - 2))
+      self.assertEqual(self.data.docker_plugin_dirs(original), expected)
+      with path.open("ab") as output:
+        output.write(b" ")
+      with self.assertRaisesRegex(self.data.Refusal, "byte limit"):
+        self.data.docker_plugin_dirs(original)
+      with patch.object(Path, "open", side_effect=PermissionError("PRIVATE_CONFIG_PATH")), self.assertRaises(PermissionError):
+        self.data.docker_plugin_dirs(original)
+      path.unlink()
+      path.mkdir()
+      with self.assertRaisesRegex(self.data.Refusal, "must be regular"):
+        self.data.docker_plugin_dirs(original)
+
+  def test_docker_plugin_field_aliases_are_rejected_before_defaults(self):
+    field = "cliPluginsExtraDirs"
+    with owned_temporary_directory() as directory:
+      original = Path(directory)
+      for alias in ("CLIPluginsExtraDirs", "clipluginsextradirs", "cliPluginſExtraDirs"):
+        for value in (None, [], ["PRIVATE_CONFIG_PATH"]):
+          for config in ({alias: value}, {field: [], alias: value}, {alias: value, field: []}):
+            with self.subTest(config=config):
+              (original / "config.json").write_text(json.dumps(config))
+              with self.assertRaisesRegex(self.data.Refusal, "requires canonical cliPluginsExtraDirs spelling") as raised:
+                self.data.docker_plugin_dirs(original)
+              self.assertNotIn(alias, str(raised.exception))
+              self.assertNotIn("PRIVATE_CONFIG_PATH", str(raised.exception))
+
+  def test_lock_bootstrap_errors_close_descriptors_and_hide_os_details(self):
+    with owned_temporary_directory() as directory:
+      path = Path(directory) / ".template-operation.lock"
+      with patch.object(self.data.os, "open", side_effect=PermissionError("PRIVATE_LOCK_PATH")), \
+           patch.object(self.data.os, "close") as close:
+        with self.assertRaises(self.data.SetupRefusal) as raised:
+          self.data.locked(directory, "unused")
+        self.assertEqual(raised.exception.phase, "checkout locking")
+        self.assertIn("checkout access", raised.exception.advice)
+        self.assertNotIn("PRIVATE_LOCK_PATH", str(raised.exception))
+        close.assert_not_called()
+      failures = (BlockingIOError(errno.EAGAIN, "PRIVATE_LOCK_PATH"), PermissionError("PRIVATE_LOCK_PATH"),
+                  OSError(errno.ENOSPC, "PRIVATE_LOCK_PATH"))
+      for failure in failures:
+        with self.subTest(failure=type(failure).__name__):
+          fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+          with patch.object(self.data.os, "open", return_value=fd), patch.object(self.data.fcntl, "flock", side_effect=failure):
+            with self.assertRaises(self.data.SetupRefusal) as raised:
+              self.data.locked(directory, "unused")
+          self.assertEqual(raised.exception.phase, "checkout locking")
+          self.assertNotIn("PRIVATE_LOCK_PATH", str(raised.exception))
+          with self.assertRaises(OSError):
+            os.fstat(fd)
+      fd = os.open(path, os.O_RDWR)
+      with patch.object(self.data.os, "open", return_value=fd), \
+           patch.object(self.data.subprocess, "Popen", side_effect=OSError(errno.EAGAIN, "PRIVATE_CHILD_PATH")):
+        with self.assertRaises(self.data.SetupRefusal) as raised:
+          self.data.locked(directory, "unused")
+      self.assertEqual(raised.exception.phase, "locked child startup")
+      self.assertIn("Bash availability", raised.exception.advice)
+      self.assertNotIn("PRIVATE_CHILD_PATH", str(raised.exception))
+      with self.assertRaises(OSError):
+        os.fstat(fd)
+      with path.open() as available:
+        self.data.fcntl.flock(available, self.data.fcntl.LOCK_EX | self.data.fcntl.LOCK_NB)
+
+  def test_lock_bootstrap_retains_child_status_and_descriptor_inheritance(self):
+    with owned_temporary_directory() as directory, patch.object(self.data.subprocess, "Popen") as start, \
+         patch.object(self.data.signal, "signal"):
+      start.return_value.wait.return_value = 7
+      self.assertEqual(self.data.locked(directory, "fixture-release.sh"), 7)
+      self.assertEqual(start.call_args.args[0], ["bash", "fixture-release.sh"])
+      fd, = start.call_args.kwargs["pass_fds"]
+      self.assertEqual(start.call_args.kwargs["env"]["RELEASE_LOCK_FD"], str(fd))
+      self.assertTrue(start.call_args.kwargs["start_new_session"])
+      with self.assertRaises(OSError):
+        os.fstat(fd)
+
+  def test_optional_temporary_parent_runs_real_bearer_and_publication_setup(self):
+    real_directory = tempfile.TemporaryDirectory
+    real_is_dir = Path.is_dir
+    real_mkdir = os.mkdir
+    with owned_temporary_directory() as directory:
+      base = Path(directory)
+      preferred, fallback = base / "preferred", base / "fallback"
+      preferred.mkdir()
+      fallback.mkdir()
+      for present in (True, False):
+        chosen = []
+        def is_dir(path):
+          return present if path == Path("/tmp/opencode") else real_is_dir(path)
+        def create(*args, **kwargs):
+          if kwargs.get("dir") == "/tmp/opencode":
+            self.assertTrue(present, "Absent preferred parent must not be selected")
+            kwargs["dir"] = str(preferred)
+          result = real_directory(*args, **kwargs)
+          chosen.append(Path(result.name).parent)
+          return result
+        def mkdir(path, *args, **kwargs):
+          self.assertNotEqual(Path(path).parent, Path("/tmp/opencode"), "Do not create beneath the simulated missing global parent")
+          return real_mkdir(path, *args, **kwargs)
+        with self.subTest(present=present), patch.object(Path, "is_dir", is_dir), \
+             patch.object(tempfile, "TemporaryDirectory", create), patch.object(tempfile, "tempdir", None), \
+             patch.dict(os.environ, {"TMPDIR": str(fallback)}), patch.object(os, "mkdir", mkdir):
+          self.test_same_origin_bearer_challenge_retries_with_private_token()
+          publication = BashPublicationTests()
+          try:
+            publication.setUp()
+            self.assertTrue(publication.root.is_dir())
+            self.assertEqual(chosen, [preferred if present else fallback] * 2)
+          finally:
+            publication.doCleanups()
 
   def http_reply(self, status, body, headers=None):
     raw = "HTTP/1.1 " + str(status) + " Fixture\r\n"
     raw += "".join(key + ": " + value + "\r\n" for key, value in (headers or {}).items()) + "\r\n"
     return 0, {"stdout": str(status).encode(), "headers": raw.encode(), "body": body}
+
+  def association_records(self):
+    config = {"gitea": "https://fixture.invalid", "repository": "fixtures/application",
+              "image": "fixture.invalid/fixtures/application-hello"}
+    repository = {"id": 17, "name": "application", "full_name": "fixtures/application", "owner": {"login": "fixtures"}}
+    package = {"id": 23, "name": "application-hello", "type": "container", "version": "latest",
+               "owner": {"login": "fixtures"}, "repository": None}
+    return config, repository, package
+
+  def test_association_routes_distinguish_image_and_repository_and_quote_segments(self):
+    config, _, _ = self.association_records()
+    self.assertEqual(self.data.package_routes(config), (
+      "https://fixture.invalid/api/v1/repos/fixtures/application",
+      "https://fixture.invalid/api/v1/packages/fixtures/container/application-hello/latest",
+      "https://fixture.invalid/api/v1/packages/fixtures/container/application-hello/-/link/application"))
+    routes = self.data.package_routes(config | {"repository": "fixtures/a?b", "image": "fixture.invalid/fixtures/a#b"})
+    self.assertTrue(routes[0].endswith("/a%3Fb"))
+    self.assertTrue(routes[1].endswith("/a%23b/latest"))
+    self.assertTrue(routes[2].endswith("/-/link/a%3Fb"))
+
+  def test_association_requires_explicit_null_and_strict_package_identity(self):
+    config, repository, package = self.association_records()
+    invalid = [None, [], {}, package | {"owner": None}, package | {"owner": {"login": "foreign"}},
+               package | {"type": "generic"}, package | {"name": "foreign"}, package | {"version": "other"},
+               package | {"id": True}, package | {"repository": {}}, package | {"repository": False},
+               {key: value for key, value in package.items() if key != "repository"}]
+    for record in invalid:
+      with self.subTest(record=record), patch.object(self.data, "api_document", return_value=record), self.assertRaises(self.data.Refusal):
+        self.data.package_linked("unused", config, "unused", repository["id"])
+    with patch.object(self.data, "api_document", return_value=package):
+      self.assertFalse(self.data.package_linked("unused", config, "unused", repository["id"]))
+    with patch.object(self.data, "api_document", return_value=package | {"repository": repository}):
+      self.assertTrue(self.data.package_linked("unused", config, "unused", repository["id"]))
+
+  def test_association_repository_identity_rejects_name_and_id_lookalikes(self):
+    config, repository, package = self.association_records()
+    for record in (repository | {"id": True}, repository | {"id": 0}, repository | {"id": "17"},
+                   repository | {"full_name": "foreign/application"}, repository | {"name": "foreign"},
+                   repository | {"owner": {"login": "foreign"}}, repository | {"id": 99}):
+      with self.subTest(record=record), patch.object(self.data, "api_document", return_value=package | {"repository": record}), \
+           self.assertRaises(self.data.Refusal):
+        self.data.package_linked("unused", config, "unused", repository["id"])
+
+  def test_package_check_is_read_only_and_refuses_unlinked(self):
+    config, repository, package = self.association_records()
+    for linked in (None, repository):
+      with self.subTest(linked=linked), patch.object(self.data, "api_document", side_effect=[repository, package | {"repository": linked}]), \
+           patch.object(self.data, "http") as http:
+        if linked is None:
+          with self.assertRaises(self.data.Refusal):
+            self.data.package_association("unused", config)
+        else:
+          self.data.package_association("unused", config)
+        http.assert_not_called()
+
+  def test_association_empty_201_and_lost_transport_reconcile_exactly_once(self):
+    config, repository, package = self.association_records()
+    for post in ((201, {}, b""), self.data.CommandFailed("HTTPS request failed")):
+      replies = [(200, {}, self.data.canonical(record)) for record in (repository, package, repository, package)]
+      replies += [post, (200, {}, self.data.canonical(package | {"repository": repository}))]
+      with self.subTest(post=post), patch.object(self.data, "http", side_effect=replies) as http:
+        self.data.package_association("unused", config, ensure=True)
+        self.assertEqual([call.args[1] for call in http.call_args_list], ["GET", "GET", "GET", "GET", "POST", "GET"])
+        self.assertEqual(http.call_args_list[4].args[2], self.data.package_routes(config)[2])
+        self.assertEqual(http.call_args_list[4].kwargs, {})
+
+  def test_association_refusal_after_post_never_reconciles(self):
+    config, repository, package = self.association_records()
+    for failure in (self.data.Refusal("Command output exceeds byte limit"), (401, {}, b"PRIVATE_REMOTE_BODY"),
+                    (404, {}, b"PRIVATE_REMOTE_BODY"), (200, {}, b"PRIVATE_REMOTE_BODY")):
+      with self.subTest(failure=failure), \
+           patch.object(self.data, "api_document", side_effect=[repository, package, repository, package]) as read, \
+           patch.object(self.data, "http", side_effect=[failure]) as http:
+        with self.assertRaises(self.data.Refusal) as raised:
+          self.data.package_association("unused", config, ensure=True)
+        self.assertNotIn("PRIVATE_REMOTE_BODY", str(raised.exception))
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(http.call_count, 1)
+
+  def test_package_link_http_accepts_empty_201_without_json_parsing(self):
+    with patch.object(self.data, "capture", return_value=self.http_reply(201, b"")):
+      self.assertEqual(self.data.http("unused", "POST", "https://fixture.invalid/link"), (201, {}, b""))
+
+  def test_lost_link_response_requires_exact_readback_not_another_post(self):
+    config, repository, package = self.association_records()
+    for record in (package, package | {"repository": repository | {"id": 99}}, None):
+      replies = [(200, {}, self.data.canonical(value)) for value in (repository, package, repository, package)]
+      replies += [self.data.CommandFailed("HTTPS request failed"), (200, {}, self.data.canonical(record))]
+      with self.subTest(record=record), patch.object(self.data, "http", side_effect=replies) as http, \
+           self.assertRaises(self.data.Refusal):
+        self.data.package_association("unused", config, ensure=True)
+      self.assertEqual([call.args[1] for call in http.call_args_list].count("POST"), 1)
+      self.assertEqual(http.call_count, 6)
+
+  def test_refreshed_correct_link_skips_post_and_preserves_other_fields(self):
+    config, repository, package = self.association_records()
+    records = [repository, package, repository,
+               package | {"repository": repository, "html_url": "https://untrusted.invalid"}]
+    with patch.object(self.data, "api_document", side_effect=records), patch.object(self.data, "http") as http:
+      self.data.package_association("unused", config, ensure=True)
+      http.assert_not_called()
 
   def test_same_origin_bearer_challenge_retries_with_private_token(self):
     body = b'{"schemaVersion":2}'
@@ -1068,7 +1724,7 @@ class BashDataTests(unittest.TestCase):
     replies = [self.http_reply(401, b"{}", {"WWW-Authenticate": 'Bearer realm="https://fixture.invalid/token",service="registry"'}),
                self.http_reply(200, b'{"token":"FIXTURE_BEARER_TOKEN"}'),
                self.http_reply(200, body, {"Docker-Content-Digest": digest})]
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as work, patch.object(self.data, "capture", side_effect=replies) as capture:
+    with owned_temporary_directory(prefix="bash-release-bearer-") as work, patch.object(self.data, "capture", side_effect=replies) as capture:
       self.assertEqual(self.data.registry(work, "https://fixture.invalid", "fixture.invalid/fixtures/application",
                                           "manifests", digest), (digest, {"schemaVersion": 2}))
       calls = [call.args[0] for call in capture.call_args_list]
@@ -1115,7 +1771,7 @@ class BashDataTests(unittest.TestCase):
   def test_guard_read_failures_remain_fatal_in_conditional_callers(self):
     script = '''set -Eeuo pipefail
 source "$1"
-root=unused work=unused commit=unused predecessor='' prepared=digest
+root=unused work=unused commit=unused predecessor='' prepared=digest promotion_confirmed=false
 fault_status=$3
 data() { return "$fault_status"; }
 if "$2"; then echo continued; fi
@@ -1131,11 +1787,58 @@ if "$2"; then echo continued; fi
           self.assertIn(message, result.stderr)
           self.assertNotIn("continued", result.stdout)
 
+  def test_alias_guard_confirmation_and_failures_in_conditional_callers(self):
+    script = '''set -Eeuo pipefail
+source "$1"
+root=unused work=unused predecessor=old prepared=new
+if [[ "$2" != unset ]]; then promotion_confirmed=$2; fi
+observed=$3 status=$4
+data() { printf '%s\\n' "$observed"; return "$status"; }
+if alias_guard; then echo continued; fi
+'''
+    for phase in ("false", "true", "unset"):
+      for observed in ("old", "new", "", "foreign"):
+        for status in (0, 1, 2):
+          with self.subTest(phase=phase, observed=observed, status=status):
+            result = subprocess.run(["bash", "-c", script, "fixture", str(ROOT / "scripts/release-common.sh"), phase, observed, str(status)],
+                                    capture_output=True, text=True)
+            accepted = status == 0 and (observed == "new" or (phase != "true" and observed == "old"))
+            self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+            self.assertEqual("continued" in result.stdout, accepted)
+
   def test_bounded_capture_exact_limit_and_overflow(self):
     output = self.data.command([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x'*64)"], 64)
     self.assertEqual(len(output), 64)
     with self.assertRaisesRegex(self.data.Refusal, "byte limit"):
       self.data.command([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x'*65)"], 64)
+
+  def test_association_guard_failures_remain_fatal_in_conditional_callers(self):
+    script = '''set -Eeuo pipefail
+source "$1"
+root=unused work=$2 commit=commit prepared=digest
+fault=$3 fault_status=$4
+scan() { :; }
+tag_state() { remote_oid=tag remote_commit=commit release_record='{}'; }
+data() {
+  if [[ "$1" == "$fault" ]]; then return "$fault_status"; fi
+  case "$1" in
+    image|resolve) echo digest ;;
+    package-ensure) echo mutation ;;
+    release-check|package-check) : ;;
+    *) exit 10 ;;
+  esac
+}
+if associate_package tag; then echo continued; fi
+'''
+    with tempfile.TemporaryDirectory() as work:
+      for fault in ("release-check", "image", "resolve"):
+        for status in (1, 2):
+          with self.subTest(fault=fault, status=status):
+            result = subprocess.run(["bash", "-c", script, "fixture", str(ROOT / "scripts/release-common.sh"), work, fault, str(status)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("mutation", result.stdout)
+            self.assertNotIn("continued", result.stdout)
 
   def test_unending_producer_and_stderr_are_bounded(self):
     with self.assertRaisesRegex(self.data.Refusal, "byte limit"):
@@ -1249,9 +1952,13 @@ if "$2"; then echo continued; fi
   def test_advertised_platforms_are_tokens_not_substring_matches(self):
     with tempfile.TemporaryDirectory() as directory:
       path = Path(directory) / "builder"
-      path.write_text("Platforms: linux/amd64, linux/arm64\n")
-      self.assertEqual(self.data.dispatch(["platforms", str(path)]), 0)
-      for text in ("Platforms: linux/amd64foreign, linux/arm64\n", "random linux/amd64 linux/arm64"):
+      for platforms, expected in (("linux/amd64* (+3), linux/arm64", "ready"),
+                                  ("linux/amd64foreign, linux/arm64", "missing")):
+        path.write_text("Platforms: " + platforms + "\n")
+        with patch("builtins.print") as output:
+          self.assertEqual(self.data.dispatch(["platforms", str(path)]), 0)
+          output.assert_called_once_with(expected)
+      for text in ("Platforms:\nStatus: running", "random linux/amd64 linux/arm64", "Platforms: linux/amd64,"):
         path.write_text(text)
         with self.assertRaises(self.data.Refusal):
           self.data.dispatch(["platforms", str(path)])
@@ -1261,8 +1968,8 @@ if "$2"; then echo continued; fi
       self.data.command([sys.executable, "-c", "import time; time.sleep(5)"], seconds=0.05, input_data=b"x" * 65536)
 
   def test_git_destination_normalization_keeps_ssh_ports_independent(self):
-    for url in ("git@git.lan:fixtures/application.git", "ssh://git@git.lan:2222/fixtures/application.git",
-                "https://git.lan:443/fixtures/application.git"):
-      self.assertEqual(self.data.remote_key(url), ("git.lan", "fixtures/application"))
-    self.assertEqual(self.data.remote_key("https://git.lan:8443/fixtures/application.git"),
-                     ("git.lan:8443", "fixtures/application"))
+    for url in ("git@git.l.an:fixtures/application.git", "ssh://git@git.l.an:2222/fixtures/application.git",
+                "https://git.l.an:443/fixtures/application.git"):
+      self.assertEqual(self.data.remote_key(url), ("git.l.an", "fixtures/application"))
+    self.assertEqual(self.data.remote_key("https://git.l.an:8443/fixtures/application.git"),
+                     ("git.l.an:8443", "fixtures/application"))

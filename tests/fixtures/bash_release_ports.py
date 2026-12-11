@@ -5,12 +5,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
-
-from docker_selection import default_endpoint, host_tls_material, select_builder, select_context
 
 
 base = Path(os.environ["BASH_TEST_STATE"])
@@ -18,6 +17,9 @@ state_path = base / "state.json"
 state = json.loads(state_path.read_text())
 arguments = sys.argv[1:]
 tool = Path(sys.argv[0]).name
+
+if state.get("hostile_output"):
+  print("HOSTILE_REMOTE_OUTPUT SENTINEL_PRIVATE_TOKEN " + str(base / "token"), file=sys.stderr)
 
 
 def save():
@@ -40,47 +42,15 @@ def store(value):
   return digest
 
 
-def package_version(name, reference):
-  versions = state.setdefault("package_versions", {})
-  if name not in versions:
-    state["next_package_id"] = state.get("next_package_id", 40) + 1
-    versions[name] = {"id": state["next_package_id"], "version": name,
-                      "created_at": "2026-10-24T00:00:00Z", "name": "application", "type": "container",
-                      "owner": {"id": 7, "login": "fixtures"}}
-  item = versions[name]
-  raw = state["objects"][reference].encode()
-  item["files"] = [{"id": item["id"] * 10, "name": "manifest.json", "size": len(raw),
-                    "sha256": hashlib.sha256(raw).hexdigest()}]
-
-
-def package_fault(stage):
-  if state.get("package_fault_stage") == stage:
-    state["package_repository"] = {"id": 99, "full_name": "fixtures/foreign"}
-    state.pop("package_fault_stage")
-    event("package-foreign:" + stage)
-    save()
-
-
-def inject_input(stage):
-  fault = state.get("inject_input")
-  if fault and fault["stage"] == stage:
-    state.pop("inject_input")
-    root = Path(state["root"])
-    subprocess.run(["/usr/bin/git", "-C", str(root), "update-index", "--assume-unchanged", "notes.md"], check=True)
-    with (root / "notes.md").open("a") as output:
-      output.write("\nHidden late note change.\n")
-    event("input-change:" + stage)
-    save()
-
-
 def docker_selection():
   directory = Path(os.environ.get("DOCKER_CONFIG") or str(Path.home() / ".docker"))
   configuration = json.loads((directory / "config.json").read_text()) if (directory / "config.json").exists() else {}
+  explicit = os.environ.get("DOCKER_CONTEXT") or None
   host = os.environ.get("DOCKER_HOST") or None
-  context = select_context(os.environ, configuration)
+  context = explicit or ("default" if host else configuration.get("currentContext", "default"))
   if context == "default":
-    endpoint = default_endpoint(os.environ)
-    tls = "host-tls" if host and os.environ.get("DOCKER_TLS_VERIFY") else "local"
+    endpoint = host if host and not explicit else "unix:///var/run/docker.sock"
+    tls = "host-tls" if host and not explicit and os.environ.get("DOCKER_TLS_VERIFY") else "local"
     if tls == "host-tls":
       assert (Path(os.environ["DOCKER_CERT_PATH"]) / "ca.pem").read_text() == "fixture-host-ca"
   else:
@@ -93,21 +63,63 @@ def docker_selection():
     tls = "context-tls"
   buildx = Path(os.environ.get("BUILDX_CONFIG") or str(directory / "buildx"))
   current = json.loads((buildx / "current").read_text()) if (buildx / "current").exists() else {}
-  builder = select_builder(arguments, os.environ, current)
-  return {"operation": arguments[:2], "context": context, "endpoint": endpoint, "tls": tls, "builder": builder,
-          "tls_verify": os.environ.get("DOCKER_TLS_VERIFY"), "cert_path": os.environ.get("DOCKER_CERT_PATH")}
+  builder = os.environ.get("BUILDX_BUILDER") or current.get("Name", "default")
+  result = {"operation": arguments[:2], "context": context, "endpoint": endpoint, "tls": tls, "builder": builder,
+            "tls_verify": os.environ.get("DOCKER_TLS_VERIFY"), "cert_path": os.environ.get("DOCKER_CERT_PATH")}
+  if state.get("plugin_discovery") and arguments[0] == "buildx":
+    # Model the original Go struct decoder independently of the canonical-only helper.
+    extra = []
+    for key, value in configuration.items():
+      if key.casefold() == "cliPluginsExtraDirs".casefold():
+        extra = value or []
+    assert isinstance(extra, list) and all(isinstance(value, str) for value in extra)
+    directories = [*map(Path, extra), directory / "cli-plugins", *map(Path, state["plugin_system_dirs"])]
+    for candidate in (path / "docker-buildx" for path in directories):
+      if candidate.exists():
+        assert candidate.is_file() and os.access(candidate, os.X_OK), "Invalid plugin candidate must not fall through"
+        result |= {"plugin": str(candidate.absolute()), "plugin_identity": candidate.read_text()}
+        break
+    else:
+      event("plugin-discovery-missing")
+      sys.exit(1)
+  return result
 
 
 if tool == "git":
   if "remote" in arguments and "get-url" in arguments:
-    print("https://192.0.2.10/" + ("foreign/project.git" if state.get("wrong_remote") else "fixtures/application.git"))
-    if state.get("multiple_remotes"):
-      print("https://foreign.invalid/fixtures/application.git")
+    if "--push" in arguments:
+      if state.get("push_urls_change_after_build") and state.get("prepared"):
+        state.pop("push_urls_change_after_build")
+        state["push_url_output"] = "https://git.l.an/fixtures/application.git\nhttps://foreign.invalid/other/project.git\n"
+        event("push-urls-changed")
+        save()
+      if "--all" in arguments:
+        event("push-urls-read")
+        fault = state.get("push_url_fault")
+        if fault == "command":
+          sys.exit(1)
+        if fault == "overflow":
+          sys.stdout.buffer.write(b"x" * 16777217)
+          sys.exit(0)
+        if fault == "encoding":
+          sys.stdout.buffer.write(b"\xff\n")
+          sys.exit(0)
+      if "push_url_output" in state:
+        value = state["push_url_output"]
+        # Model get-url's first-entry default separately from --all.
+        sys.stdout.write(value if "--all" in arguments else value.split("\n")[0] + "\n")
+        sys.exit(0)
+    print("https://git.l.an/" + ("foreign/project.git" if state.get("wrong_remote") else "fixtures/application.git"))
     sys.exit(0)
   if "ls-remote" in arguments and "refs/heads/main" in arguments and state.get("wrong_main"):
     print("a" * 40 + "\trefs/heads/main")
     sys.exit(0)
-  is_push = "push" in arguments
+  source_push = "push" in arguments and any(arg.endswith(":refs/heads/main") for arg in arguments)
+  if source_push:
+    event("source-push")
+    if state.get("reject_source") or (state.get("reject_bump") and state["releases"]):
+      sys.exit(1)
+  is_push = "push" in arguments and not source_push
   if is_push:
     event("tag-push")
   tags = "ls-remote" in arguments and "--tags" in arguments
@@ -150,6 +162,8 @@ if tool == "git":
     sys.stderr.buffer.write(result.stderr)
   else:
     result = subprocess.run(["/usr/bin/git", *arguments])
+  if source_push and state.get("lose_source_response"):
+    sys.exit(1)
   if is_push and state.pop("lose_tag", False):
     save()
     sys.exit(1)
@@ -161,36 +175,22 @@ if tool == "docker":
     output.write(json.dumps(selection) + "\n")
   if arguments[:2] == ["buildx", "inspect"]:
     event("builder")
-    if state.get("change_builder") and "login" in (base / "events").read_text().splitlines():
-      print("Name: changed\nDriver: docker\n\nNodes:\nName: changed\nEndpoint: default\nStatus: running")
-      sys.exit(0)
-    print("Name: " + selection["builder"])
-    print("Driver: " + state.get("driver", "docker"))
-    print("\nNodes:\nName: fixture-node\nEndpoint: " + selection["context"] + "\nStatus: running")
-    print("Platforms: " + ("linux/amd64" if state.get("unsupported") else "linux/amd64, linux/arm64"))
-    if state.get("builder_flags"):
-      print("BuildKit daemon flags: --config /unverifiable/buildkitd.toml")
-  elif arguments[:2] == ["buildx", "version"]:
-    print("fixture buildx v1")
-  elif arguments[0] == "info":
-    if arguments[-1] == "{{json .ClientInfo.Plugins}}":
-      path = str(base / "bin/docker")
-      if state.get("plugin_missing"):
-        path = "/missing/docker-buildx"
-      print(json.dumps([{"Name": "buildx", "Path": path}]))
-    elif arguments[-1] == "{{json .RegistryConfig}}":
-      print(json.dumps(state.get("registry_security", {"IndexConfigs": {"192.0.2.10": {"Secure": True}},
-        "InsecureRegistryCIDRs": []})))
-    elif arguments[-1] == "{{json .ID}}":
-      print(json.dumps("fixture-daemon"))
-    else:
-      raise AssertionError("Unexpected info format")
+    if state.get("builder_failure"):
+      sys.exit(1)
+    assert arguments == ["buildx", "inspect", "--bootstrap"]
+    print("Platforms: " + state.get("advertised", "linux/amd64" if state.get("unsupported") else "linux/amd64, linux/arm64"))
+  elif arguments == ["run", "--privileged", "--rm", "tonistiigi/binfmt", "--install", "amd64,arm64"]:
+    event("binfmt")
+    if state.get("install_failure"):
+      sys.exit(1)
+    if state.get("repairable"):
+      state["unsupported"] = False
+      save()
+    if state.get("reinspect_failure"):
+      state["builder_failure"] = True
+      save()
   elif arguments[:2] == ["context", "show"]:
     print(selection["context"])
-  elif arguments[:2] == ["context", "inspect"]:
-    material = host_tls_material(os.environ) if selection["tls"] == "host-tls" else ["ca.pem"]
-    print(json.dumps([{"Endpoints": {"docker": {"Host": selection["endpoint"], "SkipTLSVerify": False}},
-      "TLSMaterial": {"docker": material} if selection["tls"] != "local" else {}}]))
   elif arguments[0] == "login":
     event("login")
     assert sys.stdin.read() == "SENTINEL_PRIVATE_TOKEN"
@@ -198,20 +198,30 @@ if tool == "docker":
     assert "credsStore" not in config and "credHelpers" not in config
     assert "SENTINEL_PRIVATE_TOKEN" not in json.dumps(config)
     assert "UNRELATED_AUTH_SENTINEL" not in json.dumps(config)
-    if state.get("flip_current"):
-      current = Path(os.environ["BUILDX_CONFIG"]) / "current"
-      current.write_text(json.dumps({"Name": "foreign-builder"}))
-    inject_input("login")
+    if state.get("plugin_discovery"):
+      assert set(config) == {"auths", "cliPluginsExtraDirs"}
+      assert all(Path(value).is_absolute() for value in config["cliPluginsExtraDirs"])
+      # Persist only the synthetic private config for post-login fixture assertions.
+      (base / "private-docker-config.json").write_text(json.dumps(config))
+      (Path(os.environ["DOCKER_CONFIG"]) / "config.json").write_text(json.dumps(config))
   elif arguments[:2] == ["buildx", "build"]:
-    if state.get("expected_builder") and selection["builder"] != state["expected_builder"]:
-      event("wrong-builder:build")
-      sys.exit(1)
     event("build")
+    if state.get("build_barrier"):
+      with (base / "build-entered").open("wb", buffering=0) as output:
+        output.write(b"entered")
+      descriptor = os.open(base / "build-release", os.O_RDONLY | os.O_NONBLOCK)
+      try:
+        assert select.select([descriptor], [], [], 30)[0], "Build barrier timed out"
+        assert os.read(descriptor, 1) == b"1", "Build barrier was not released"
+      finally:
+        os.close(descriptor)
+      event("build-barrier-released")
+    if state.get("build_failure"):
+      sys.exit(1)
     if state.get("hang_build"):
       time.sleep(20)
     context = Path(arguments[-1])
     assert (context / "Dockerfile").is_file() and not (context / ".git").exists()
-    assert (context / "apache-baikal.conf").is_file() and (context / "docker-entrypoint.sh").is_file()
     assert not (context / "ignored-secret").exists()
     labels = {arguments[i + 1].split("=", 1)[0]: arguments[i + 1].split("=", 1)[1]
               for i, arg in enumerate(arguments) if arg == "--label"}
@@ -227,30 +237,20 @@ if tool == "docker":
     oid = store(index)
     state["aliases"][arguments[arguments.index("--tag") + 1].rsplit(":", 1)[1]] = oid
     state["prepared"] = oid
-    for member in members:
-      package_version(member["digest"], member["digest"])
-    package_version(arguments[arguments.index("--tag") + 1].rsplit(":", 1)[1], oid)
-    package_fault("build")
     if state.get("change_latest_build"):
       state["aliases"]["latest"] = store({"foreign": True})
     Path(arguments[arguments.index("--metadata-file") + 1]).write_text(json.dumps({
       "containerimage.digest": "sha256:" + "0" * 64 if state.get("bad_metadata") else oid}))
     save()
-    inject_input("build")
     if state.get("lose_build"):
       sys.exit(1)
   elif arguments[:3] == ["buildx", "imagetools", "create"]:
-    if state.get("expected_builder") and selection["builder"] != state["expected_builder"]:
-      event("wrong-builder:promote")
-      sys.exit(1)
     event("promote")
     state["aliases"]["latest"] = arguments[-1].split("@", 1)[1]
-    package_version("latest", state["aliases"]["latest"])
-    package_fault("promote")
+    state["promotion_ready"] = True
     if state.get("oversize_after_promotion"):
       state["oversized"] = True
     save()
-    inject_input("promote")
     if state.pop("lose_promotion", False):
       save()
       sys.exit(1)
@@ -266,41 +266,41 @@ url = urlsplit(arguments[-1])
 method = arguments[arguments.index("--request") + 1]
 route = unquote(url.path)
 status, headers, body = 200, {}, None
+raw_body = None
+target_repository = {"id": 17, "name": "application", "full_name": "fixtures/application", "owner": {"login": "fixtures"}}
+association_resource = None
 event("http:" + method + ":" + route)
-if route == "/api/v1/repos/fixtures/application":
-  body = {"id": state.get("repository_id", 12), "full_name": "fixtures/application", "has_packages": True,
-          "owner": {"id": 7, "login": "fixtures"}}
-elif route == "/api/v1/packages/fixtures":
-  page = int(parse_qs(url.query)["page"][0])
-  body = [{k: v for k, v in value.items() if k != "files"} | {"repository": state.get("package_repository")}
-          for value in state.get("package_versions", {}).values()] if page == 1 else []
-elif route == "/api/v1/packages/fixtures/container/application/-/link/application":
-  assert method == "POST" and "--data-binary" not in arguments
+if state.get("http_transport_failure"):
+  sys.exit(7)
+if route == "/api/v1/repos/fixtures/application" and method == "GET":
+  association_resource = "target"
+  body = target_repository
+elif route == "/api/v1/packages/fixtures/container/application-hello/latest" and method == "GET":
+  association_resource = "package"
+  body = {"id": 23, "owner": {"login": "fixtures"}, "type": "container", "name": "application-hello",
+          "version": "latest", "repository": None if state.get("hide_link") else state.get("linked_repository")}
+  if "latest" not in state["aliases"]:
+    status = 404
+elif route == "/api/v1/packages/fixtures/container/application-hello/-/link/application" and method == "POST":
   event("package-link")
-  if state.get("deny_package_link"):
-    status, body = 403, {}
+  assert "--data-binary" not in arguments
+  assert auth.name == "api.curl"
+  fault = state.get("link_fault")
+  if fault in ("transport", "timeout"):
+    sys.exit(28 if fault == "timeout" else 7)
+  if state.get("linked_repository") is not None:
+    status = 400
+  elif fault in ("denied", "missing", "server", "wrong_status"):
+    status = {"denied": 403, "missing": 404, "server": 500, "wrong_status": 200}[fault]
   else:
-    assert state.get("package_versions") and state.get("package_repository") is None
-    state["package_repository"] = {"id": 12, "full_name": "fixtures/application"}
-    if state.get("package_content_drift"):
-      next(iter(state["package_versions"].values()))["files"][0]["size"] += 1
+    if fault != "ignore":
+      state["linked_repository"] = target_repository if fault != "conflict_after" else target_repository | {"id": 99}
     save()
-    if state.get("lose_package_link"):
+    status, raw_body = 201, b""
+    if fault == "overflow":
+      raw_body = b" " * 4194305
+    if fault == "lost":
       sys.exit(7)
-    status, body = 201, b""
-  inject_input("link")
-elif route.startswith("/api/v1/packages/fixtures/container/application/"):
-  version = route.removeprefix("/api/v1/packages/fixtures/container/application/")
-  files = version.endswith("/files")
-  if files:
-    version = version[:-6]
-  value = state.get("package_versions", {}).get(version)
-  if value is None:
-    status, body = 404, {}
-  elif files:
-    body = value["files"]
-  else:
-    body = {k: v for k, v in value.items() if k != "files"} | {"repository": state.get("package_repository")}
 elif route.endswith("/releases") and method == "POST":
   event("release-post")
   if state.get("fail_release"):
@@ -325,18 +325,6 @@ elif route.endswith("/tags"):
 elif route.startswith("/v2/"):
   reference = route.rsplit("/", 1)[1]
   fault = None
-  if reference == "latest" and "promote" in (base / "events").read_text().splitlines() and state.get("after_promotion"):
-    state["after_promotion_reads"] = state.get("after_promotion_reads", 0) + 1
-    if state["after_promotion_reads"] == 2:
-      fault = state.pop("after_promotion")
-      event("after-promotion-injected:" + fault)
-      if fault == "predecessor":
-        state["aliases"]["latest"] = state["predecessor"]
-      elif fault == "missing":
-        state["aliases"].pop("latest", None)
-      elif fault == "foreign":
-        state["aliases"]["latest"] = store({"foreign": True})
-    save()
   if reference == "latest" and "tag-confirmed" in (base / "events").read_text().splitlines() and "promote" not in (base / "events").read_text().splitlines():
     state["promotion_reads"] = state.get("promotion_reads", 0) + 1
     if state["promotion_reads"] == 2 and state.get("promotion_read_fault"):
@@ -346,6 +334,21 @@ elif route.startswith("/v2/"):
         state["aliases"]["latest"] = store({"foreign": True})
       elif fault == "prepared":
         state["aliases"]["latest"] = state["prepared"]
+        state["promotion_ready"] = True
+    save()
+  if reference == "latest" and state.get("promotion_ready") and state.get("post_confirmation_fault") and fault != "prepared":
+    state["confirmation_reads"] = state.get("confirmation_reads", 0) + 1
+    if state["confirmation_reads"] == 1:
+      event("promotion-confirmation-read")
+    elif state["confirmation_reads"] == 2:
+      fault = state.pop("post_confirmation_fault")
+      event("post-confirmation-injected:" + fault)
+      if fault == "predecessor":
+        state["aliases"]["latest"] = state["post_confirmation_predecessor"]
+      elif fault == "absent":
+        state["aliases"].pop("latest", None)
+      elif fault == "foreign":
+        state["aliases"]["latest"] = store({"foreign": True})
     save()
   if fault in ("transport", "timeout"):
     sys.exit(28 if fault == "timeout" else 7)
@@ -364,7 +367,36 @@ else:
   raise AssertionError("Unexpected fixture HTTP route")
 if state.get("status"):
   status = state["status"]
-data = body if isinstance(body, bytes) else encode(body)
+if association_resource:
+  count_key = association_resource + "_reads"
+  state[count_key] = state.get(count_key, 0) + 1
+  fault = state.get("association_fault", {})
+  if fault.get("resource") == association_resource and state[count_key] == fault.get("read", 1):
+    kind = fault["kind"]
+    event("association-read-injected:" + kind)
+    if kind in ("transport", "timeout"):
+      save()
+      sys.exit(28 if kind == "timeout" else 7)
+    if kind in ("missing", "unauthorized", "server", "redirect"):
+      status = {"missing": 404, "unauthorized": 401, "server": 500, "redirect": 302}[kind]
+    elif kind in ("malformed", "overflow"):
+      raw_body = b"{broken" if kind == "malformed" else b" " * 4194305
+    elif kind == "null":
+      body = None
+    elif kind == "absent_repository":
+      body.pop("repository")
+    elif kind == "wrong_name":
+      body["name"] = "another-package"
+    elif kind == "wrong_version":
+      body["version"] = "rt-foreign"
+    elif kind == "wrong_id":
+      body["id"] = 99
+    elif kind == "change_latest":
+      state["aliases"]["latest"] = store({"foreign": True})
+    else:
+      raise AssertionError("Unexpected association fault")
+  save()
+data = encode(body) if raw_body is None else raw_body
 if route.startswith("/v2/"):
   if fault == "overflow":
     data = b" " * 4194305

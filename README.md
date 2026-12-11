@@ -4,11 +4,11 @@
   - [Quick start](#quick-start)
   - [Documentation](#documentation)
 
-Runs [Baïkal](https://sabre.io/baikal/) **0.12.1** with Apache, PHP 8.4, and SQLite. Version 0.4.0 links published packages to their configured repository by default; see [release notes](docs/releases/0.4.0.md). The default deployment still selects the existing AMD64/ARM64 `v0.2.0` image at `git.lan`; it is not silently upgraded.
+Runs [Baïkal](https://sabre.io/baikal/) **0.12.1** with Apache, PHP 8.4, and SQLite. Releases use the [Bash release workflow](docs/release.md); publication generates notes per release and advances `VERSION` automatically. The default deployment still selects the existing AMD64/ARM64 `v0.2.0` image at `git.lan`; it is not silently upgraded.
 
 ## Quick start
 
-Install Docker Engine and the Docker Compose v2 plugin. Configure Docker daemon trust for `git.lan` and [registry login](docs/release.md#pull-a-package) if the package is private. From the project directory:
+Install Docker Engine and the Docker Compose v2 plugin. Configure Docker daemon trust for `git.lan` and [registry login](docs/image-usage.md#authenticate-and-run) if the package is private. From the project directory:
 
 ```sh
 docker compose pull baikal
@@ -27,4 +27,4 @@ Use **http://<docker-host-ip>:8080/dav.php/** for CalDAV/CardDAV clients with th
 ## Documentation
 
 - [Operations](docs/operations.md): network configuration, storage, backups, updates, and logs.
-- [Build and release](docs/release.md): AMD64/ARM64 image publication, package association, explicit digest upgrades, credentials, and recovery.
+- [Build and release](docs/release.md): AMD64/ARM64 image publication, generated notes, credentials, and recovery.
