@@ -30,6 +30,21 @@ class BashInterfaceTests(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn("No arguments: build and publish", result.stdout)
 
+  def test_baikal_defaults_and_compose_deployment_are_preserved(self):
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    self.assertIn("ARG BAIKAL_VERSION=0.13.1", dockerfile)
+    self.assertIn("ARG BAIKAL_SHA256=c24875733394dcf4f2f95bb18dac0e9eacc4392082e1960f08122c18304ccd56", dockerfile)
+    self.assertIn("sha256sum --check", dockerfile)
+    self.assertIn("FROM php:8.4-apache-bookworm", dockerfile)
+    compose = (ROOT / "docker-compose.yml").read_text()
+    for expected in ("git.lan/dev/baikal-docker:v0.2.0", "0.0.0.0:8080:80", "./config:/var/www/baikal/config",
+                     "./data:/var/www/baikal/Specific", "http://127.0.0.1/admin/"):
+      self.assertIn(expected, compose)
+    self.assertNotIn("BAIKAL_VERSION:", compose)
+    self.assertEqual((ROOT / ".dockerignore").read_text().splitlines(),
+                     ["*", "!Dockerfile", "!apache-baikal.conf", "!docker-entrypoint.sh"])
+
+
   def test_validate_needs_no_credentials_or_remote_operations(self):
     environment = os.environ | {"GIT_TOKEN": "/missing/must-not-be-read"}
     result = subprocess.run(["bash", str(ROOT / "scripts/release.sh"), "--validate"], env=environment,
@@ -64,21 +79,6 @@ class BashInterfaceTests(unittest.TestCase):
     self.assertEqual(config["tag"], "v" + version)
     self.assertEqual(config["schema"], 2)
     self.assertRegex(config["notes"], r"^docs/releases/\d+\.\d+\.\d+\.md$")
-
-  def test_baikal_defaults_and_compose_deployment_are_preserved(self):
-    dockerfile = (ROOT / "Dockerfile").read_text()
-    self.assertIn("ARG BAIKAL_VERSION=0.12.1", dockerfile)
-    self.assertIn("ARG BAIKAL_SHA256=0449abb72b151d39d9c08c63cb83a05d9e9adb065b1165ef6786b0b6a13d203c", dockerfile)
-    self.assertIn("sha256sum --check", dockerfile)
-    self.assertIn("FROM php:8.4-apache-bookworm", dockerfile)
-    compose = (ROOT / "docker-compose.yml").read_text()
-    for expected in ("git.lan/dev/baikal-docker:v0.2.0", "0.0.0.0:8080:80", "./config:/var/www/baikal/config",
-                     "./data:/var/www/baikal/Specific", "http://127.0.0.1/admin/"):
-      self.assertIn(expected, compose)
-    self.assertNotIn("BAIKAL_VERSION:", compose)
-    self.assertEqual((ROOT / ".dockerignore").read_text().splitlines(),
-                     ["*", "!Dockerfile", "!apache-baikal.conf", "!docker-entrypoint.sh"])
-
 
 def helper_module():
   spec = importlib.util.spec_from_file_location("bash_release_data", ROOT / "scripts/release-data.py")

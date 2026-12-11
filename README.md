@@ -4,7 +4,7 @@
   - [Quick start](#quick-start)
   - [Documentation](#documentation)
 
-Runs [Baïkal](https://sabre.io/baikal/) **0.12.1** with Apache, PHP 8.4, and SQLite. Releases use the [Bash release workflow](docs/release.md); publication generates notes per release and advances `VERSION` automatically. The default deployment still selects the existing AMD64/ARM64 `v0.2.0` image at `git.lan`; it is not silently upgraded.
+Runs [Baïkal](https://sabre.io/baikal/) **0.13.1** with Apache, PHP 8.4, and SQLite. Releases use the [Bash release workflow](docs/release.md); publication generates notes per release and advances `VERSION` automatically. The default deployment still selects the existing AMD64/ARM64 `v0.2.0` image at `git.lan`; it is not silently upgraded.
 
 ## Quick start
 

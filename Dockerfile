@@ -1,7 +1,7 @@
 FROM debian:bookworm-slim AS release
 
-ARG BAIKAL_VERSION=0.12.1
-ARG BAIKAL_SHA256=0449abb72b151d39d9c08c63cb83a05d9e9adb065b1165ef6786b0b6a13d203c
+ARG BAIKAL_VERSION=0.13.1
+ARG BAIKAL_SHA256=c24875733394dcf4f2f95bb18dac0e9eacc4392082e1960f08122c18304ccd56
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip \

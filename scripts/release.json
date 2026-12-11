@@ -5,6 +5,6 @@
   "image": "git.lan/dev/baikal-docker",
   "username": "dev",
   "token_file": "~/.config/git/token",
-  "notes": "docs/releases/0.4.0.md",
+  "notes": "docs/releases/0.5.0.md",
   "platforms": ["linux/amd64", "linux/arm64"]
 }
