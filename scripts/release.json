@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "gitea": "https://git.lan",
+  "gitea": "https://git.l.an",
   "repository": "dev/baikal-docker",
-  "image": "git.lan/dev/baikal-docker",
+  "image": "git.l.an/dev/baikal-docker",
   "username": "dev",
   "token_file": "~/.config/git/token",
   "notes": "docs/releases/0.5.0.md",

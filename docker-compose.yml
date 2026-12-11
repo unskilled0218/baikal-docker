@@ -1,6 +1,6 @@
 services:
   baikal:
-    image: git.lan/dev/baikal-docker:v0.2.0
+    image: git.l.an/dev/baikal-docker:v0.2.0
     pull_policy: always
     build:
       context: .

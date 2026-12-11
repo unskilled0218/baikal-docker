@@ -18,7 +18,7 @@ docker image inspect '<saved-reference-from-legacy-release>'
 Check the restored reference's OS, architecture, revision, and version labels against the legacy release. The saved staging reference is the portable load handle, not the producer's engine ID. After backup and explicit deployment selection, retag locally only if required:
 
 ```sh
-docker image tag '<saved-reference-from-legacy-release>' git.lan/dev/baikal-docker:v0.2.0
+docker image tag '<saved-reference-from-legacy-release>' git.l.an/dev/baikal-docker:v0.2.0
 docker compose up -d --no-build --pull never
 ```
 

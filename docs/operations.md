@@ -53,7 +53,7 @@ or calendar/contact data.
 
 ## Updates
 
-To update the deployed image, explicitly select the desired immutable `git.lan/dev/baikal-docker@sha256:<digest>` in `docker-compose.yml`, then pull and restart. Obtain the verified digest from the publication summary or the release's plain image tag. Git tags keep the `v` prefix; image tags do not. The existing default remains `v0.2.0`; do not replace it with mutable `latest` unless automatic alias movement is intended.
+To update the deployed image, explicitly select the desired immutable `git.l.an/dev/baikal-docker@sha256:<digest>` in `docker-compose.yml`, then pull and restart. Obtain the verified digest from the publication summary or the release's plain image tag. Git tags keep the `v` prefix; image tags do not. The existing default remains `v0.2.0`; do not replace it with mutable `latest` unless automatic alias movement is intended.
 
 ```sh
 docker compose pull baikal

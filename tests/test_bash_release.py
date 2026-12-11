@@ -37,7 +37,7 @@ class BashInterfaceTests(unittest.TestCase):
     self.assertIn("sha256sum --check", dockerfile)
     self.assertIn("FROM php:8.4-apache-bookworm", dockerfile)
     compose = (ROOT / "docker-compose.yml").read_text()
-    for expected in ("git.lan/dev/baikal-docker:v0.2.0", "0.0.0.0:8080:80", "./config:/var/www/baikal/config",
+    for expected in ("git.l.an/dev/baikal-docker:v0.2.0", "0.0.0.0:8080:80", "./config:/var/www/baikal/config",
                      "./data:/var/www/baikal/Specific", "http://127.0.0.1/admin/"):
       self.assertIn(expected, compose)
     self.assertNotIn("BAIKAL_VERSION:", compose)

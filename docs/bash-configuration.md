@@ -9,7 +9,7 @@
 
 The release interface is `scripts/release.sh`, `scripts/release-common.sh`, `scripts/release-data.py`, and `scripts/release.json`; the project root supplies `Dockerfile`, `.dockerignore`, and `VERSION`. Ignore `.template-operation.lock`, `.release-template/`, and `.template-transaction/`.
 
-This repository targets `dev/baikal-docker` and `git.lan/dev/baikal-docker`. Commit the setup and push clean `main`. Schema 2 requires a full clone, Git author/committer identity, and permission to push to `main`.
+This repository targets `dev/baikal-docker` and `git.l.an/dev/baikal-docker`. Commit the setup and push clean `main`. Schema 2 requires a full clone, Git author/committer identity, and permission to push to `main`.
 
 `origin` must have exactly one effective push URL matching the target. Checks use `git remote get-url --push --all origin`, including rewrites and fallback URLs. Multiple entries, even duplicates, are refused. The first effective fetch URL must also match. Keep Git configuration unchanged and exclude other writers through completion; repeated checks are not atomic locks.
 
