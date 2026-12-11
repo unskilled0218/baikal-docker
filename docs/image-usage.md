@@ -9,7 +9,7 @@
 The image is `git.l.an/dev/baikal-docker`. Use your Gitea login and a protected package-read token. The example below uses login `dev`; replace it as needed. Never put tokens in arguments or logs.
 
 ```sh
-docker login git.l.an --username dev --password-stdin < "$HOME/.config/git/token"
+docker login git.l.an --username dev --password-stdin < "$HOME/.config/token/git"
 docker pull git.l.an/dev/baikal-docker:latest
 ```
 

@@ -4,7 +4,7 @@
   "repository": "dev/baikal-docker",
   "image": "git.l.an/dev/baikal-docker",
   "username": "dev",
-  "token_file": "~/.config/git/token",
+  "token_file": "~/.config/token/git",
   "notes": "docs/releases/0.5.0.md",
   "platforms": ["linux/amd64", "linux/arm64"]
 }
